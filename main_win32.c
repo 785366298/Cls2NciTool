@@ -10,7 +10,7 @@
 #include "cls2nci_core.h"
 #include "output_batch.h"
 
-#define TITLE L"CLS 转 NCI 工具 v2.6"
+#define TITLE L"CLS 转 NCI 工具 v2.7"
 #define APP_CLASS L"Cls2NciTool.Main"
 #define WM_CONFIRM_REPLACE (WM_APP + 1)
 #define WM_JOB_DONE (WM_APP + 2)

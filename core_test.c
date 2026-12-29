@@ -15,7 +15,19 @@ static NciError error;
 static NciReport report;
 static NciBuffer out;
 
-/* Independent, literal golden output. No production template or sample NCI reads. */
+/* Self-contained CLS and hand-written reference bytes, including the entire header. */
+static const char straight_cls[] =
+    "TOOL PATH/TEST_SLOT\r\n"
+    "TLDATA/MILL,7.5\r\n"
+    "MSYS/0,0,0,1,0,0,0,1,0\r\n"
+    "$$ synthetic slot\r\n"
+    "PAINT/PATH\r\n"
+    "RAPID\r\nGOTO/12.5,-3,6,0,0,1\r\n"
+    "FEDRAT/MMPM,415\r\nGOTO/12.5,-3,-0.75\r\n"
+    "PAINT/COLOR,14\r\nGOTO/18,-1.5,-0.75\r\n"
+    "RAPID\r\nGOTO/18,-1.5,6\r\n"
+    "END-OF-PATH\r\n";
+
 static const char expected[] =
     "1050\r\n"
     "9 34 0 0 0 0 0 0 T\r\n"
@@ -24,7 +36,7 @@ static const char expected[] =
     "1012\r\n"
     "2 0 0 0 0 0 0 0 0 0\r\n"
     "1013\r\n"
-    "0 10. 0.2 1 1 0. 0. 0. 2 C:\\MCAM9\\MILL\\TOOLS\\FLATMILL.MC9\r\n"
+    "0 7.5 0.2 1 1 0. 0. 0. 2 C:\\MCAM9\\MILL\\TOOLS\\FLATMILL.MC9\r\n"
     "1014\r\n"
     "1. 0. 0. 0. 1. 0. 0. 0. 1.\r\n"
     "1016\r\n"
@@ -48,7 +60,7 @@ static const char expected[] =
     "20003\r\n"
     "\r\n"
     "20004\r\n"
-    "1 19 5 1 10. 0.2 0. 0. 1 1 250. 250. 250. 9000 1 2\r\n"
+    "1 19 5 1 7.5 0.2 0. 0. 1 1 415. 415. 415. 4200 1 2\r\n"
     "20006\r\n"
     "0 0. 0. 0. 0. 0. 0. 0.\r\n"
     "20007\r\n"
@@ -56,41 +68,38 @@ static const char expected[] =
     "20008\r\n"
     "0. 0. 1. 0 0. 0. 0 0. 0.\r\n"
     "1001\r\n"
-    "0 100 2 1 1 1 0 9000 250. 1 100. -5. 10. 0. 0. 0. 0 0.\r\n"
+    "0 100 2 1 1 1 0 4200 415. 1 12.5 -3. 6. 0. 0. 0. 0 0.\r\n"
     "0\r\n"
-    "0 100. -5. 10. -2. 0\r\n"
-    "0\r\n"
-    "0 100. -5. 0. -2. 0\r\n"
+    "0 12.5 -3. 6. -2. 0\r\n"
     "1\r\n"
-    "0 0. -5. 0. 250. 3300\r\n"
+    "0 12.5 -3. -0.75 415. 0\r\n"
+    "1\r\n"
+    "0 18. -1.5 -0.75 415. 3300\r\n"
     "0\r\n"
-    "0 0. -5. 10. -2. 0\r\n"
+    "0 18. -1.5 6. -2. 0\r\n"
     "1003\r\n"
     "0. 0. 0.\r\n";
 
-static void sample_test(void) {
-    char sample[2048];
-    FILE *f = fopen("samples/CLS.cls", "rb");
-    CHECK(f);
-    size_t size = fread(sample, 1, sizeof sample, f);
-    CHECK(feof(f) && !ferror(f) && fclose(f) == 0);
-    CHECK(nci_scan(sample, size, &report, &error));
-    CHECK(!strcmp(report.cls_diameter, "10") && !strcmp(report.cls_feed, "250"));
+static void straight_test(void) {
+    const NciParams params = {"415", "4200", "7.5"};
+    const size_t size = sizeof straight_cls - 1;
+    CHECK(nci_scan(straight_cls, size, &report, &error));
+    CHECK(!strcmp(report.cls_diameter, "7.5") && !strcmp(report.cls_feed, "415"));
     nci_free_report(&report);
-    CHECK(nci_convert(sample, size, &defaults, &out, &report, &error));
+    CHECK(nci_convert(straight_cls, size, &params, &out, &report, &error));
     CHECK(out.size == sizeof expected - 1 && memcmp(out.data, expected, out.size) == 0);
-    CHECK(report.lines == 21 && report.paint == 8 && report.rapid == 3 && report.linear == 1);
+    CHECK(report.lines == 14 && report.paint == 2 && report.rapid == 2 && report.linear == 2);
     CHECK(!report.diameter_changed && !report.feed_changed);
-    printf("PASS sample: %zu bytes, CRLF + GBK, 21 lines, PAINT=8 rapid=3 linear=1\n", out.size);
+    printf("PASS M26-01: synthetic straight path, %zu exact bytes including CRLF and GBK\n", out.size);
     nci_free(&out);
     nci_free_report(&report);
     const NciParams changed = {"123.45000", "7654.50", "10.5000"};
-    CHECK(nci_convert(sample, size, &changed, &out, &report, &error));
+    CHECK(nci_convert(straight_cls, size, &changed, &out, &report, &error));
     CHECK(strstr(out.data, "1013\r\n0 10.5 0.2 1 1 0. 0. 0. 2 C:\\MCAM9\\MILL\\TOOLS\\FLATMILL.MC9\r\n"));
     CHECK(strstr(out.data, "20004\r\n1 19 5 1 10.5 0.2 0. 0. 1 1 123.45 123.45 123.45 7654.5 1 2\r\n"));
-    CHECK(strstr(out.data, "1001\r\n0 100 2 1 1 1 0 7654.5 123.45 1 100. -5. 10. 0. 0. 0. 0 0.\r\n"
-          "0\r\n0 100. -5. 10. -2. 0\r\n0\r\n0 100. -5. 0. -2. 0\r\n"
-          "1\r\n0 0. -5. 0. 123.45 3300\r\n0\r\n0 0. -5. 10. -2. 0\r\n1003\r\n"));
+    CHECK(strstr(out.data, "1001\r\n0 100 2 1 1 1 0 7654.5 123.45 1 12.5 -3. 6. 0. 0. 0. 0 0.\r\n"
+          "0\r\n0 12.5 -3. 6. -2. 0\r\n1\r\n0 12.5 -3. -0.75 123.45 0\r\n"
+          "1\r\n0 18. -1.5 -0.75 123.45 3300\r\n0\r\n0 18. -1.5 6. -2. 0\r\n1003\r\n"));
     CHECK(report.diameter_changed && report.feed_changed);
     wchar_t summary[NCI_REPORT_SIZE];
     nci_report_text(&report, summary);
@@ -145,7 +154,7 @@ static void v2_fedrat_form_test(void) {
     CHECK(strstr(outputs.items[1].data, "0 0. 1. 0. 5555. 3300\r\n"));
     nci_free_all(&outputs);
     nci_free_report(&report);
-    puts("PASS v2.6: FEDRAT/MMPM and unitless FEDRAT mixed across operations, modal feeds retained");
+    puts("PASS v2.7: FEDRAT/MMPM and unitless FEDRAT mixed across operations, modal feeds retained");
 }
 
 static void nx_operations_test(void) {
@@ -217,7 +226,7 @@ static void tool_change_test(void) {
     CHECK(wcsstr(summary, L"多个 TLDATA") && wcsstr(summary, L"多个 SPINDL") && wcsstr(summary, L"ADJUST"));
     nci_free_all(&outputs);
     nci_free_report(&report);
-    puts("PASS v2.6: per-operation tool, diameter and rpm in merged headers, warnings");
+    puts("PASS v2.7: per-operation tool, diameter and rpm in merged headers, warnings");
 }
 
 static void v2_arc_operation_test(void) {
@@ -248,7 +257,7 @@ static void v2_arc_operation_test(void) {
     CHECK(headers == 2 && strstr(outputs.items[0].data, "1003\r\n0. 0. 0.\r\n"));
     nci_free_all(&outputs);
     nci_free_report(&report);
-    puts("PASS v2.6: LOAD/SPINDL, measured arc directions, helix Z, split and single operation output");
+    puts("PASS v2.7: LOAD/SPINDL, measured arc directions, helix Z, split and single operation output");
 }
 
 static void arc_direction_and_split_test(void) {
@@ -271,7 +280,7 @@ static void arc_direction_and_split_test(void) {
     CHECK(strstr(data, "2\r\n0 0 0. 1. 0. 0. 10. -1. 100. 0\r\n"));
     nci_free_all(&outputs);
     nci_free_report(&report);
-    puts("PASS v2.6: +Z/-Z small-arc codes, geometry direction and >180 degree split");
+    puts("PASS v2.7: +Z/-Z small-arc codes, geometry direction and >180 degree split");
 }
 
 static void v2_arc_reject_test(void) {
@@ -290,7 +299,7 @@ static void v2_arc_reject_test(void) {
         nci_free_all(&outputs);
         nci_free_report(&report);
     }
-    puts("PASS v2.6: arc radius, normal, feed and missing GOTO errors include line and no output");
+    puts("PASS v2.7: arc radius, normal, feed and missing GOTO errors include line and no output");
 }
 
 static void motion_boundary_test(void) {
@@ -317,7 +326,7 @@ static void motion_boundary_test(void) {
     CHECK(nci_scan(inside, sizeof inside-1, &report, &error));
     CHECK(!report.rapid && !report.low_rapid && report.missing_retract);
     nci_free_report(&report);
-    puts("PASS v2.6: first linear 3300, RAPID/FEDRAT sequence, Z warnings, inclusive range and radius boundaries");
+    puts("PASS v2.7: first linear 3300, RAPID/FEDRAT sequence, Z warnings, inclusive range and radius boundaries");
 }
 
 static void modal_test(void) {
@@ -334,13 +343,13 @@ static void modal_test(void) {
     CHECK(!strcmp(report.cls_feed_min, "75") && !strcmp(report.cls_feed_max, "100"));
     nci_free_report(&report);
     CHECK(nci_convert_v2(src, sizeof src - 1, &opts, &outputs, &report, &error));
-    CHECK(report.anonymous_operation && wcsstr(report.text, L"v2.6") && wcsstr(report.text, L"匿名工序"));
+    CHECK(report.anonymous_operation && wcsstr(report.text, L"v2.7") && wcsstr(report.text, L"匿名工序"));
     CHECK(strstr(outputs.items[0].data, "1\r\n0 0. 0. 1. 100. 3300\r\n1\r\n0 0. 0. 0. 100. 0\r\n"));
     CHECK(strstr(outputs.items[0].data, "0\r\n0 1. 0. 2. -2. 0\r\n1\r\n0 1. 0. 1. 75. 0\r\n"
                  "2\r\n0 0 0. -1. 0. 0. 0. -1. 75. 0\r\n"));
     nci_free_all(&outputs);
     nci_free_report(&report);
-    puts("PASS v2.6 modal: first origin, pure Z, RAPID with new feed, anonymous warning, ASCII names");
+    puts("PASS v2.7 modal: first origin, pure Z, RAPID with new feed, anonymous warning, ASCII names");
 }
 
 static void geometry_test(void) {
@@ -364,7 +373,7 @@ static void geometry_test(void) {
     CHECK(strstr(out.data, "0.0001 0.0001 0.0001 0.0001 1 2\r\n"));
     nci_free(&out);
     nci_free_report(&report);
-    puts("PASS v2.6 geometry: 270 and 360 degree helices, inclusive radius and parameter bounds");
+    puts("PASS v2.7 geometry: 270 and 360 degree helices, inclusive radius and parameter bounds");
 }
 
 static void decimal_arc_test(void) {
@@ -656,7 +665,7 @@ static void allocation_test(int merge) {
 #endif
 
 int main(void) {
-    sample_test();
+    straight_test();
     motion_test();
     format_test();
     v2_fedrat_form_test();

@@ -1,16 +1,59 @@
 """Linux filesystem checks and an independent decimal/motion oracle."""
 from decimal import Decimal, ROUND_HALF_UP, localcontext
-from collections import Counter
-from hashlib import sha256
+from itertools import zip_longest
 from pathlib import Path
 import math
 import os
 import random
+import re
 import resource
 import signal
 import subprocess
 import tempfile
 import time
+
+
+def reference_header(start, *, tool=1, diameter=10, rpm=9000, length=75, down="250."):
+    """Independent 20-record header for synthetic cases with nominal feed 250."""
+    rows = [
+        "1050", "9 34 0 0 0 0 0 0 T",
+        "1011", "0. 0. 0. 0. 0. 0. 0. 0. 0. 0.",
+        "1012", "2 0 0 0 0 0 0 0 0 0",
+        "1013", fr"0 {diameter}. 0.2 1 1 0. 0. 0. 2 C:\MCAM9\MILL\TOOLS\FLATMILL.MC9",
+        "1014", "1. 0. 0. 0. 1. 0. 0. 0. 1.",
+        "1016", "2 19 1 1 0. 0. 0. 41 0 1 2 0 0. -1 1 2 2",
+        "1017", "1. 0. 0. 0. 1. 0. 0. 0. 1.",
+        "1025", "0 0 0 0 0 0 0 0 0 0",
+        "1027", "1. 0. 0. 0. 1. 0. 0. 0. 1. 0. 0. 0.",
+        "1028", "0 0 0. 0. 1. 0. 0. 1. 0 0 0 0",
+        "1029", "0. 0. 0. 0. 0. 0. 0. 0. 0. 0 0",
+        "1020", "0. 0. 0. 0. 0. 0. 0 0. 0. 0. 0. 0 10000 NONE",
+        "20001", "粗皮刀",
+        "20002", "",
+        "20003", "",
+        "20004", f"{tool} 19 5 1 {diameter}. 0.2 0. 0. {tool} {tool} 250. {down} 250. {rpm} 1 2",
+        "20006", "0 0. 0. 0. 0. 0. 0. 0.",
+        "20007", f"0. {length}. 77. 76. 25. 50. 25. 0 0. 0. 1",
+        "20008", "0. 0. 1. 0 0. 0. 0 0. 0.",
+        "1001", f"0 100 2 {tool} {tool} {tool} 0 {rpm} 250. 1 {start} 0. 0. 0. 0 0.",
+    ]
+    return ("\r\n".join(rows) + "\r\n").encode("gbk")
+
+
+TAIL = b"1003\r\n0. 0. 0.\r\n"
+STRAIGHT_CLS = (
+    b"TOOL PATH/TEST_RAMP\r\nPAINT/PATH\r\n"
+    b"RAPID\r\nGOTO/-7.25,2,9\r\n"
+    b"FEDRAT/42.5\r\nGOTO/-7.25,2,1\r\n"
+    b"FEDRAT/MMPM,315\r\nGOTO/-3,6,-1.25\r\n"
+    b"RAPID\r\nGOTO/-3,6,9\r\nEND-OF-PATH\r\n"
+)
+STRAIGHT_NCI = reference_header("-7.25 2. 9.", down="42.5") + (
+    b"0\r\n0 -7.25 2. 9. -2. 0\r\n"
+    b"1\r\n0 -7.25 2. 1. 42.5 0\r\n"
+    b"1\r\n0 -3. 6. -1.25 315. 3300\r\n"
+    b"0\r\n0 -3. 6. 9. -2. 0\r\n"
+) + TAIL
 
 
 def size_limit(limit, disposition=signal.SIG_DFL):
@@ -30,19 +73,15 @@ def convert(src, dst, args=("250", "9000", "10"), *, expect=True, limit=False):
 def check_files(folder):
     source = folder / "三轴 测试.cls"
     output = folder / "转换 结果.nci"
-    valid = Path("samples/CLS.cls").read_bytes()
-    expected = Path("output_sample.nci").read_bytes()
-    reference = Path("samples/NCI.NCI").read_bytes().split(b"\r\n")
-    rows = expected.split(b"\r\n")
-    assert len(expected) == 845 and len(rows) == 51 and rows[-1] == b""
-    assert [i+1 for i in range(40) if reference[i] != rows[i]] == [32, 40]
-    assert rows[25] == bytes.fromhex("b4 d6 c6 a4 b5 b6") and rows[-3:] == reference[-3:]
+    reference = folder / "straight-reference.nci"
+    reference.write_bytes(STRAIGHT_NCI)
+    valid = STRAIGHT_CLS
     for existing in (False, True):
         if existing:
             output.write_bytes(b"unchanged")
         source.write_bytes(valid.replace(b"END-OF-PATH", b"CIRCLE/1,2,3\r\nEND-OF-PATH"))
         failed = convert(source, output, expect=False)
-        assert b"CIRCLE" in failed.stderr and b"21" in failed.stderr
+        assert b"CIRCLE" in failed.stderr and "第 11 行".encode() in failed.stderr
         source.write_bytes(valid)
         convert(source, output, ("250", "NaN", "10"), expect=False)
         failed = convert(source, output, expect=False, limit=True)
@@ -65,11 +104,48 @@ def check_files(folder):
     assert "同一文件".encode() in convert(source, alias, expect=False).stderr
     assert source.read_bytes() == alias.read_bytes() == valid
     result = convert(source, output)
-    assert f"输出文件 {output}".encode() in result.stdout
-    assert output.read_bytes() == expected and not list(folder.glob("*.tmp.*"))
+    assert result.stdout.endswith(f"输出文件 {output}\n".encode())
+    assert output.read_bytes() == reference.read_bytes() and not list(folder.glob("*.tmp.*"))
     failed = convert(source, folder / "missing" / "out.nci", expect=False)
     assert "输出目录不存在".encode() in failed.stderr and not (folder / "missing").exists()
     print("PASS CLI: Unicode paths, directory, read-only and same-file guards, no create/overwrite on errors or short write")
+
+
+def listed_paths(report):
+    def unescape(match):
+        code = match[1]
+        if code.startswith(b"x"):
+            return bytes.fromhex(code[1:].decode("ascii"))
+        return {b"\\": b"\\", b"r": b"\r", b"n": b"\n"}[code]
+
+    prefix = "输出文件 ".encode()
+    return [re.sub(rb"\\(x[0-9A-F]{2}|.)", unescape, line[len(prefix):])
+            for line in report.splitlines() if line.startswith(prefix)]
+
+
+def check_path_listing(folder):
+    src = folder / "listing.cls"
+    src.write_bytes(STRAIGHT_CLS * 2)
+    for name, escaped in [
+        ("中文 空格", "中文 空格"),
+        ("一\n输出文件 二\r\\n\\r\\x41", r"一\n输出文件 二\r\\n\\r\\x41"),
+        ("\\\t\x01\v\f\x1b\x1f\x7f", r"\\\x09\x01\x0B\x0C\x1B\x1F\x7F"),
+        ("\x85\u2028\u2029", r"\xC2\x85\xE2\x80\xA8\xE2\x80\xA9"),
+        (os.fsdecode(b"raw\xff\xf4\x90\x80\x80"), r"raw\xFF\xF4\x90\x80\x80"),
+    ]:
+        base = folder / (name + ".nci")
+        for split in (False, True):
+            suffixes = ["_1.nci", "_2.nci"] if split else [".nci"]
+            paths = [folder / (name + suffix) for suffix in suffixes]
+            args = ("250", "9000", "10", "--mode=split" if split else "--mode=single")
+            run = convert(src, base, args)
+            assert not run.stderr
+            lines = [f"输出文件 {folder}/{escaped}{suffix}" for suffix in suffixes]
+            assert run.stdout.decode().splitlines()[-len(lines):] == lines
+            assert listed_paths(run.stdout) == [os.fsencode(p) for p in paths]
+            expected = STRAIGHT_NCI if split else STRAIGHT_NCI.removesuffix(TAIL) + STRAIGHT_NCI
+            assert all(p.read_bytes() == expected for p in paths)
+    print("PASS L26-02: single/split path round-trip, Unicode, spaces, backslash, CR/LF, controls and raw bytes")
 
 
 def check_file_size_limit(folder):
@@ -111,7 +187,7 @@ def check_input_errors(folder):
         assert dst.read_bytes() == b"keep" and not list(folder.glob("protected.nci.*"))
     check(src, "文件不存在")
     check(folder, "普通文件")
-    src.write_bytes(Path("samples/CLS.cls").read_bytes())
+    src.write_bytes(STRAIGHT_CLS)
     check(src / "x", "非目录项")
     src.chmod(0)
     try:
@@ -188,70 +264,118 @@ def check_large_arcs(folder):
     print("PASS CLI: 50000-line large arc file, 25000 arcs and counts")
 
 
+def assert_nx_bytes(actual, expected):
+    if actual != expected:
+        rows = zip_longest(actual.split(b"\r\n"), expected.split(b"\r\n"))
+        for line, (got, want) in enumerate(rows, 1):
+            assert got == want, f"NX NCI line {line}: got {got!r}, expected {want!r}"
+
+
+def check_nx_counterexamples(data, expected):
+    # Inject the two audit differences in memory only, after checking the original.
+    first = b"2\r\n0 0 0. -1. 0. 0. 0. -1. 100. 0\r\n"
+    extra = b"3\r\n0 0 0. 1. 0. 0. 1. -1. 100. 0\r\n"
+    assert first in data
+    for replacement in (first.replace(b"100.", b"101."), extra + first):
+        changed = data.replace(first, replacement, 1)
+        try:
+            assert_nx_bytes(changed, expected)
+        except AssertionError:
+            continue
+        raise AssertionError("NX assertion accepted corrupted motion data")
+
+
 def check_nx_scale(folder):
-    # Purely synthetic large multi-operation case (fictional counts/parameters).
     source, base = folder / "nx.cls", folder / "nx.nci"
-    records = []
+    records, operations = [], []
+    # Pure Z cutting lines only descend, predominantly at 3000. No upward feed.
+    head = reference_header("1. 0. 1.", tool=3, diameter=8, rpm=6000, length=60, down="3000.")
     for op in range(4):
         records += [f"TOOL PATH/ROUGH_{op+1},TOOL,D8", "TLDATA/MILL,8,0,60,0,0",
                     "MSYS/0,0,0,1,0,0,0,1,0"]
         if op == 0:
             records.append("LOAD/TOOL,3,ADJUST,3")
         records += ["SPINDL/RPM,6000,CLW", "PAINT/PATH", "RAPID", "GOTO/1,0,1,0,0,1"]
+        moves = ["0", "0 1. 0. 1. -2. 0"]
         x, y = 1, 0
-        for i in range(op, 12000, 4):
+        for step, i in enumerate(range(op, 12000, 4)):
             records += ["PAINT/COLOR,31", "FEDRAT/MMPM,100" if i % 3 == 0 else "FEDRAT/3000.0000"]
+            feed = "100." if i % 3 == 0 else "3000."
+            z = formatted(Decimal(-i).scaleb(-4))
             if i < 11000:
-                records.append("CIRCLE/0,0,0,0,0,1,1")
-                x, y = y, -x
+                normal = 1 if step % 10 < 5 else -1
+                records.append(f"CIRCLE/0,0,0,0,0,{normal},1")
+                ex, ey = normal*y, -normal*x
+                # Determine the reference code from geometry, independent of the CLI.
+                cross = x*ey - y*ex
+                assert abs(cross) == 1
+                moves += ["2" if cross < 0 else "3", f"0 0 {ex}. {ey}. 0. 0. {z} -1. {feed} 0"]
+                x, y = ex, ey
+            else:
+                moves += ["1", f"0 {x}. {y}. {z} {feed} 0"]
             records.append(f"GOTO/{x},{y},{-i/10000:.4f}")
             if i < 7000:
                 records.append(f"GOTO/{x},{y},{-(i+1)/10000:.4f}")
+                next_z = formatted(Decimal(-i-1).scaleb(-4))
+                moves += ["1", f"0 {x}. {y}. {next_z} {feed} 0"]
         records.append("END-OF-PATH")
+        assert moves[::2].count("2") == moves[::2].count("3") == 1375
+        operations.append(head + ("\r\n".join(moves) + "\r\n").encode())
     assert len(records) == 54033
     source.write_bytes("".join(s + ("\r\n" if i % 2 else "\n")
                                for i, s in enumerate(records)).rstrip().encode())
-    run = convert(source, base, ("250", "6000", "8", "--mode=split", "--no-override-feed"))
-    assert all(s.encode() in run.stdout for s in ("总行数 54033", "工序 4", "快速移动 4",
-               "直线移动 8000", "圆弧移动 11000", "CLS 进给 3000", "沿用"))
-    parts = [(folder / f"nx_{i}.nci").read_bytes() for i in range(1, 5)]
-    assert all(b"1001\r\n0 100 2 3 3 3 0 6000 250." in data for data in parts)
-    convert(source, base, ("250", "6000", "8", "--mode=single"))
-    tail = b"1003\r\n0. 0. 0.\r\n"
+    paths = [folder / f"nx_{i}.nci" for i in range(1, 5)]
+    for mode, message in [("split", "按工序分文件输出。"), ("single", "单文件输出。")]:
+        run = convert(source, base, ("250", "6000", "8", f"--mode={mode}", "--no-override-feed"))
+        lines = run.stdout.decode().splitlines()
+        assert lines[:2] == ["v2.7  工序 4    总行数 54033    忽略 PAINT 12004",
+                             "快速移动 4    直线移动 8000    圆弧移动 11000"]
+        assert "CLS 刀径 8 mm    CLS 进给 3000 mm/min（范围 100-3000）    CLS 转速 6000 rpm    刀号 3" in lines
+        assert "头段名义进给 250 mm/min    切削段保留 CLS 逐段进给。  " + message in lines
+        assert "说明：未指定 LOAD 的后续工序沿用上一工序刀号。" in lines
+        assert listed_paths(run.stdout) == [os.fsencode(p) for p in (paths if mode == "split" else [base])]
+
+    parts = [path.read_bytes() for path in paths]
     merged = base.read_bytes()
-    assert merged == b"".join(data.removesuffix(tail) for data in parts) + tail
-    assert merged.count(b"\r\n2\r\n") == 11000 and merged.count(b"\r\n1\r\n") == 8000
-    print("PASS synthetic NX: 54033 lines, 4 operations, 12000 feeds, 11000 arcs, 8000 lines, both modes")
+    expected_single = b"".join(operations) + TAIL
+    for data, operation in zip(parts, operations, strict=True):
+        assert_nx_bytes(data, operation + TAIL)
+    assert_nx_bytes(merged, expected_single)
+    assert merged == b"".join(data.removesuffix(TAIL) for data in parts) + TAIL
+    check_nx_counterexamples(parts[0], operations[0] + TAIL)
+    check_nx_counterexamples(merged, expected_single)
+    print("PASS synthetic NX: 54033 lines, 4 operations, 5500 CW + 5500 CCW, exact headers and moves in both modes")
+    print("PASS L26-01: rejected first arc feed 100 -> 101 and extra code 3 in both modes")
 
 
-def check_sample_arcs(folder):
-    # The first two arcs in each mirrored sample are quarter turns. Derive
-    # the CLS normals from the vectors, independently of the NCI codes.
-    source, output = folder / "geometry.cls", folder / "geometry.nci"
-    for name in ("arc-2op.NCI", "arc-2op-b.NCI"):
-        lines = (Path("samples") / name).read_bytes().split(b"\r\n")
-        records = list(zip(lines[::2], lines[1::2]))
-        start = next(i for i, (code, _) in enumerate(records) if code in (b"2", b"3"))
-        x, y, z = map(Decimal, records[start-1][1].decode().split()[1:4])
-        cls = ["RAPID", f"GOTO/{x},{y},{z}", "FEDRAT/1234.0000"]
-        expected = []
-        for code, data in records[start:start+2]:
-            fields = data.decode().split()
-            assert len(fields) == 10
-            ex, ey, cx, cy, ez = map(Decimal, fields[2:7])
-            ax, ay, bx, by = x-cx, y-cy, ex-cx, ey-cy
-            r2 = ax*ax + ay*ay
-            assert r2 > 0 and r2 == bx*bx + by*by and ax*bx + ay*by == 0
-            # The measured CLS convention is opposite the NCI arc direction.
-            normal = 1 if ax*by - ay*bx < 0 else -1
-            assert code == (b"2" if normal > 0 else b"3")
-            cls += [f"CIRCLE/{cx},{cy},{z},0,0,{normal},{r2.sqrt()}", f"GOTO/{ex},{ey},{ez}"]
-            expected += [code, " ".join(fields[:8] + ["1234.", "0"]).encode()]
-            x, y, z = ex, ey, ez
-        source.write_text("\n".join(cls + ["END-OF-PATH"]), encoding="ascii")
+def check_mirrored_arcs(folder):
+    # Two mirrored pairs of quarter turns about (4, -2), starting east.
+    for normal, mid_y, code in [(1, -5, 2), (-1, 1, 3)]:
+        source = folder / f"mirror{code}.cls"
+        output = folder / f"mirror{code}.nci"
+        reference = folder / f"mirror{code}-reference.nci"
+        source.write_text("RAPID\nGOTO/7,-2,4\nFEDRAT/165.5\n"
+                          f"CIRCLE/4,-2,4,0,0,{normal},3\nGOTO/4,{mid_y},2.5\n"
+                          f"FEDRAT/205\nCIRCLE/4,-2,2.5,0,0,{normal},3\nGOTO/1,-2,1\n"
+                          "END-OF-PATH\n", encoding="ascii")
+        reference.write_bytes(reference_header("7. -2. 4.") + (
+            "0\r\n0 7. -2. 4. -2. 0\r\n"
+            f"{code}\r\n0 0 4. {mid_y}. 4. -2. 2.5 -1. 165.5 0\r\n"
+            f"{code}\r\n0 0 1. -2. 4. -2. 1. -1. 205. 0\r\n"
+        ).encode() + TAIL)
         convert(source, output)
-        assert output.read_bytes().split(b"\r\n")[42:-3] == expected
-    print("PASS CLI v2.6: mirrored NCI samples, quarter-turn cross products, arc codes and helix Z")
+        data = output.read_bytes()
+        assert data == reference.read_bytes()
+        moves = data.split(b"\r\n")[40:-3]
+        x, y = map(Decimal, moves[1].decode().split()[1:3])
+        for turn, row in zip(moves[2::2], moves[3::2], strict=True):
+            ex, ey, cx, cy = map(Decimal, row.decode().split()[2:6])
+            ax, ay, bx, by = x-cx, y-cy, ex-cx, ey-cy
+            assert ax*ax + ay*ay == bx*bx + by*by == 9 and ax*bx + ay*by == 0
+            cross = ax*by - ay*bx
+            assert cross == -9 * normal and turn == (b"2" if cross < 0 else b"3")
+            x, y = ex, ey
+    print("PASS M26-01: synthetic mirrored arcs, exact NCI bytes, quarter-turn cross products and helix Z")
 
 
 def check_v2(folder):
@@ -281,7 +405,7 @@ END-OF-PATH
     run = convert(source, base, ("100", "1500", "10", "--mode", "separate"))
     assert not base.exists()
     assert all(s.encode() in run.stdout for s in
-               ("v2.6", "工序 2", "快速移动 1", "直线移动 3", "圆弧移动 2", "范围 100-400",
+               ("v2.7", "工序 2", "快速移动 1", "直线移动 3", "圆弧移动 2", "范围 100-400",
                 "最低快速移动终点 Z 1 mm", "快速移动直达低位", "工序 1  末段 Z -1 mm", "工序 2  末段 Z 0 mm",
                 "圆弧扫角", "cflg", "圆弧进给显式写值", "单文件多工序拼法", "1016", "1050", "CCLW"))
     assert run.stdout.decode().count("末段无退刀") == 2
@@ -323,7 +447,7 @@ END-OF-PATH
     failed = convert(bad, base, ("100", "1500", "10"), expect=False)
     assert b"CIRCLE" in failed.stderr and "第 3 行".encode() in failed.stderr
     assert not base.exists()
-    print("PASS CLI v2.6: two operation files, default single = explicit single, arc error protection")
+    print("PASS CLI v2.7: two operation files, default single = explicit single, arc error protection")
 
 
 def check_fedrat_errors(folder):
@@ -340,15 +464,14 @@ def check_fedrat_errors(folder):
     first.write_bytes(b"old")
     convert(source, base, ("250", "9000", "10", "--mode=split"), expect=False)
     assert first.read_bytes() == b"old" and not (folder / "bad_feed_2.nci").exists()
-    print("PASS CLI v2.6: invalid FEDRAT in operation 2, exact line and no output in either mode")
+    print("PASS CLI v2.7: invalid FEDRAT in operation 2, exact line and no output in either mode")
 
 
 def check_batch_save(folder):
     source = folder / "batch.cls"
     base = folder / "batch.NCI"
     first, second = folder / "batch_1.nci", folder / "batch_2.nci"
-    source.write_bytes(Path("samples/CLS.cls").read_bytes() * 2)
-    expected = Path("output_sample.nci").read_bytes()
+    source.write_bytes(STRAIGHT_CLS * 2)
     first.write_bytes(b"original")
     second.mkdir()
     split = ("250", "9000", "10", "--mode=split")
@@ -366,9 +489,9 @@ def check_batch_save(folder):
     second.unlink()
     second.write_bytes(b"old second")
     convert(source, base, ("250", "9000", "10", "--mode", "separate"))
-    assert first.read_bytes() == second.read_bytes() == expected
+    assert first.read_bytes() == second.read_bytes() == STRAIGHT_NCI
     assert not base.exists() and not list(folder.glob("batch*.tmp.*"))
-    print("PASS CLI v2.6: batch preflight, rollback after second rename fails, overwrite and .NCI suffix")
+    print("PASS CLI v2.7: batch preflight, rollback after second rename fails, overwrite and .NCI suffix")
 
 
 
@@ -454,7 +577,7 @@ END-OF-PATH
     text = convert(source, dest, ("250", "1500", "10.12345", "--mode=split")).stdout.decode()
     assert "刀径不一致" not in text and "多个 TLDATA" not in text
     assert header(folder / "tools_1.nci")["1013"][1] == b"10.1235"
-    print("PASS v2.6: independent D/S selection, Z feed modes and ties, tool geometry, clamping, rounding")
+    print("PASS v2.7: independent D/S selection, Z feed modes and ties, tool geometry, clamping, rounding")
 
 
 def check_full_arcs(folder):
@@ -477,7 +600,7 @@ def check_full_arcs(folder):
             assert fields[7:] == ["-1.", "250." if flag else "120.", "0"]
             x, y = ex, ey
         assert (x, y) == (13, 2)
-    print("PASS v2.6: two half-arcs per full circle/helix, endpoints, center, Z, codes and feeds")
+    print("PASS v2.7: two half-arcs per full circle/helix, endpoints, center, Z, codes and feeds")
 
 
 def check_large_sweep_split(folder):
@@ -504,7 +627,7 @@ def check_large_sweep_split(folder):
             assert rows[::2] == ([b"2"] if k == 1 else [b"3"]) * 2
             assert rows[1] == f"0 0 -5. 0. 0. 0. {z} -1. 100. 0".encode()
             assert rows[3] == f"0 0 {x}. {k*y}. 0. 0. -9. -1. 100. 0".encode()
-    print("PASS CLI v2.6 helix: both directions, 270 and oblique sweeps, antipode and proportional Z")
+    print("PASS CLI v2.7 helix: both directions, 270 and oblique sweeps, antipode and proportional Z")
 
 
 def check_rounded_arcs(folder):
@@ -533,7 +656,7 @@ def check_rounded_arcs(folder):
                 dst.unlink()
             else:
                 assert not dst.exists()
-    print("PASS CLI v2.6 rounding: round_flip, round_half, collapse, angle and radius changes, no output")
+    print("PASS CLI v2.7 rounding: round_flip, round_half, collapse, angle and radius changes, no output")
 
 
 def check_translated_halves(folder):
@@ -555,7 +678,7 @@ def check_translated_halves(folder):
         rows = dst.read_bytes().splitlines()
         assert "圆弧移动 200".encode() in run.stdout
         assert [(c, r) for c, r in zip(rows[::2], rows[1::2]) if c in (b"2", b"3")] == expected
-    print("PASS CLI v2.6 halves: 200 translated half circles + 200 off-grid, no duplicate segment")
+    print("PASS CLI v2.7 halves: 200 translated half circles + 200 off-grid, no duplicate segment")
 
 
 def check_record_modes(folder):
@@ -569,7 +692,7 @@ def check_record_modes(folder):
         report = convert(src, dst).stdout.decode()
         assert "警告：工序 1 无 TOOL PATH 名称（匿名工序）" in report
         assert dst.read_bytes().splitlines()[40:-2] == expected
-    print("PASS CLI v2.6 modal: lower case, origin, RAPID then FEDRAT, anonymous warning")
+    print("PASS CLI v2.7 modal: lower case, origin, RAPID then FEDRAT, anonymous warning")
 
 
 def check_errors(folder):
@@ -611,7 +734,7 @@ def check_errors(folder):
             args[i] = value
             assert b"0.0001" in convert(source, dest, args, expect=False).stderr
     assert not list(folder.glob("reject*.nci*"))
-    print("PASS v2.6: late failures including multi-tool CCLW, ranges, arc tolerance, exact lines, no output")
+    print("PASS v2.7: late failures including multi-tool CCLW, ranges, arc tolerance, exact lines, no output")
 
 
 def check_feed_scale(folder):
@@ -632,7 +755,7 @@ def check_feed_scale(folder):
         assert header(dst)["20004"][10:13] == [b"250.", b"100.", b"250."]
         values = [row.split()[4] for row in dst.read_bytes().split(b"\r\n")[43:-3:2]]
         assert values == [formatted(f).encode() for f in feeds]
-        print(f"PASS v2.6: {n} distinct feeds, all values, tie and range, {elapsed:.3f}s (limit 10s)")
+        print(f"PASS v2.7: {n} distinct feeds, all values, tie and range, {elapsed:.3f}s (limit 10s)")
 
 
 def check_long_report(folder):
@@ -643,7 +766,7 @@ def check_long_report(folder):
     assert len(text) > 4096 and text.count("末段无退刀") == 120
     assert all(f"工序 {i}  末段 Z {i} mm" in text and f"输出文件 {folder}/long_{i}.nci" in text
                for i in range(1, 121))
-    print("PASS v2.6: 120 operations, no truncation of final Z warnings or output list")
+    print("PASS v2.7: 120 operations, no truncation of final Z warnings or output list")
 
 
 def rejected(src, dst, line, reason):
@@ -897,6 +1020,7 @@ def check_pipes(folder):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         check_files(Path(work))
+        check_path_listing(Path(work))
         check_file_size_limit(Path(work))
         check_input_errors(Path(work))
         check_headers(Path(work))
@@ -909,7 +1033,7 @@ if __name__ == "__main__":
         check_v2(Path(work))
         check_fedrat_errors(Path(work))
         check_batch_save(Path(work))
-        check_sample_arcs(Path(work))
+        check_mirrored_arcs(Path(work))
         check_nx_scale(Path(work))
         check_large_arcs(Path(work))
         check_moves(Path(work))

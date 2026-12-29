@@ -11,16 +11,16 @@ flags=(-std=c11 -Wall -Wextra -Wpedantic -Werror -O2)
 
 gcc "${flags[@]}" -fno-builtin -DTEST_ALLOC -Wl,--wrap=malloc,--wrap=realloc,--wrap=free \
     cls2nci_core.c core_test.c -lm -o core_test
-./core_test
+(cd "$build" && ../core_test)
 if [[ "$(gcc -dumpmachine)" == x86_64-* ]]; then
     # Exercise reduced x87 precision as well as the Linux default.
     gcc "${flags[@]}" -mpc64 -fno-builtin cls2nci_core.c core_test.c -lm -o "$build/core_pc53"
-    "$build/core_pc53" > "$build/core_pc53.out"
+    (cd "$build" && ./core_pc53 > core_pc53.out)
     echo "PASS core_test with x87 PC53"
 fi
 gcc "${flags[@]}" cls2nci_core.c cls2nci_cli.c -lm -o cls2nci_cli
-./cls2nci_cli samples/CLS.cls output_sample.nci 250 9000 10
-python3 test_cli.py
+# All CLI inputs and independent NCI references live in the test's temporary directory.
+python3 -E test_cli.py
 
 # Zig 0.13.0 bundles the MinGW headers, resource compiler and linker.
 mkdir -p tools
@@ -73,12 +73,12 @@ fi
 python3 - "$build/Cls2NciTool.exe" <<'PY'
 import pathlib, sys
 pe = pathlib.Path(sys.argv[1]).read_bytes()
-if b'<assemblyIdentity version="2.6.0.0"' not in pe:
-    raise SystemExit("Missing v2.6 assembly identity")
-for label in ("CLS 转 NCI 工具 v2.6", "v2.6  工序 ", "输出目录不存在。", "输出文件 ", "正在转换"):
+if b'<assemblyIdentity version="2.7.0.0"' not in pe:
+    raise SystemExit("Missing v2.7 assembly identity")
+for label in ("CLS 转 NCI 工具 v2.7", "v2.7  工序 ", "输出目录不存在。", "输出文件 ", "正在转换"):
     if label.encode("utf-16-le") not in pe:
         raise SystemExit(f"Missing GUI string: {label}")
-print("PASS PE: v2.6 window title, report, busy and output messages (UTF-16LE)")
+print("PASS PE: v2.7 window title, report, busy and output messages (UTF-16LE)")
 PY
 mv -f -- "$build/Cls2NciTool.exe" ./Cls2NciTool.exe
 echo "PASS PE x64 GUI: $dlls"

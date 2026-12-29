@@ -120,6 +120,35 @@ static int stage_output(OutputFile *file, const NciBuffer *out, int batch) {
     }
     return ok;
 }
+/* Escape only the listing. Preserve ordinary UTF-8 and encode unsafe or
+   undecodable characters byte by byte so even non-UTF-8 names round-trip. */
+static int print_output_path(const char *path) {
+    if (fputs("输出文件 ", stdout) == EOF) return 0;
+    mbstate_t state = {0};
+    size_t left = strlen(path);
+    while (left) {
+        wchar_t c;
+        size_t n = mbrtowc(&c, path, left, &state);
+        if (n == (size_t)-1 || n == (size_t)-2) {
+            state = (mbstate_t){0};
+            n = 1;
+            c = 0; /* Hex-escape this byte. */
+        }
+        if (c == L'\\' || c == L'\r' || c == L'\n') {
+            if (fputs(c == L'\\' ? "\\\\" : c == L'\r' ? "\\r" : "\\n", stdout) == EOF)
+                return 0;
+        } else if (c < 0x20 || (c >= 0x7f && c <= 0x9f) ||
+                   c == 0x2028 || c == 0x2029 || c > 0x10ffff) {
+            for (size_t i = 0; i < n; ++i)
+                if (printf("\\x%02X", (unsigned char)path[i]) < 0) return 0;
+        } else if (fwrite(path, 1, n, stdout) != n) {
+            return 0;
+        }
+        path += n;
+        left -= n;
+    }
+    return putchar('\n') != EOF;
+}
 static void usage(void) {
     fputs("用法：cls2nci_cli 输入.cls 输出.nci 进给 转速 刀径 [--override-feed] [--mode separate|single]\n", stderr);
 }
@@ -186,7 +215,7 @@ int main(int argc, char **argv) {
     if (ok) {
         int sent = printf("%ls\n", report.text) >= 0;
         for (size_t i = 0; sent && i < outputs.count; ++i)
-            sent = printf("输出文件 %s\n", files[i].path) >= 0;
+            sent = print_output_path(files[i].path);
         int code = sent ? 0 : errno;
         int flushed = fflush(stdout);
         if (flushed && !code) code = errno;

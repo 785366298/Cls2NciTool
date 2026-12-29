@@ -1054,7 +1054,7 @@ static void display_measure(Text *t, const char *s) {
 static size_t render_report(const Work *w, wchar_t *dest, size_t capacity) {
     const NciReport *r = w->report;
     Text t = {dest, capacity, 0};
-    wide(&t, L"v2.6  工序 "); count(&t, r->operations);
+    wide(&t, L"v2.7  工序 "); count(&t, r->operations);
     wide(&t, L"    总行数 "); count(&t, r->lines);
     wide(&t, L"    忽略 PAINT "); count(&t, r->paint);
     wide(&t, L"\r\n快速移动 "); count(&t, r->rapid);
