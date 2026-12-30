@@ -10,7 +10,7 @@
 #include "cls2nci_core.h"
 #include "output_batch.h"
 
-#define TITLE L"CLS 转 NCI 工具 v2.8"
+#define TITLE L"CLS 转 NCI 工具 v2.8.1"
 #define APP_CLASS L"Cls2NciTool.Main"
 #define WM_CONFIRM_REPLACE (WM_APP + 1)
 #define WM_JOB_DONE (WM_APP + 2)
@@ -190,6 +190,8 @@ static void choose_source(void) {
     if (!extension(ui.selected, L".cls")) {
         problem(L"请选择或拖入一个 .cls 文件。"); return;
     }
+    /* A tool override belongs to the previous selection, even if scanning fails. */
+    SendMessageW(ui.override_tool, BM_SETCHECK, BST_UNCHECKED, 0);
     size_t n = (size_t)lstrlenW(ui.selected);
     memcpy(ui.path, ui.selected, (n+1)*sizeof(wchar_t));
     SetWindowTextW(ui.src, ui.path);
@@ -421,7 +423,7 @@ static void finish_job(Job *job) {
             if (*r->cls_rpm) fill_number(ui.rpm, r->cls_rpm);
             if (*r->cls_tool) fill_number(ui.tool_number, r->cls_tool);
             if (r->multiple_tools)
-                MessageBoxW(ui.window, L"该 CLS 含多个刀号，已填入第一个刀号。勾选“覆盖刀具号”后才会统一修改。",
+                MessageBoxW(ui.window, L"该 CLS 含多个刀号，已填入首工序有效刀号（无 LOAD 时为 1）。勾选“覆盖刀具号”后才会统一修改。",
                             TITLE, MB_ICONWARNING | MB_OK);
         }
         show_status(job->status, r->text);
@@ -511,7 +513,7 @@ static int controls(void) {
     SendMessageW(ui.mode_single, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(ui.override_feed, BM_SETCHECK, BST_UNCHECKED, 0);
     SendMessageW(ui.override_tool, BM_SETCHECK, BST_UNCHECKED, 0);
-    ui.convert = child(L"BUTTON", ID_CONVERT, L"转换", BS_OWNERDRAW, 576, 350, 164, 63, ui.action);
+    ui.convert = child(L"BUTTON", ID_CONVERT, L"转换", BS_OWNERDRAW, 576, 361, 164, 44, ui.action);
     ui.report = child(L"EDIT", ID_REPORT, L"", ES_MULTILINE | ES_AUTOVSCROLL |
                       ES_READONLY | WS_VSCROLL, 40, 465, 700, 110, ui.normal);
     if (!ui.normal || !ui.bold || !ui.large || !ui.action || !ui.small || !ui.src ||
@@ -575,7 +577,7 @@ static void paint(HWND window) {
     field(dc, ui.src, 118, 122, 518);
     field(dc, ui.dest, 118, 170, 518);
 
-    section(dc, 230, 175, L"加工参数");
+    section(dc, 230, 185, L"加工参数");
     label(dc, box(40, 261, 158, 24), ui.small, MUTED, L"进给  mm/min", DT_LEFT);
     label(dc, box(218, 261, 158, 24), ui.small, MUTED, L"转速  rpm", DT_LEFT);
     label(dc, box(396, 261, 158, 24), ui.small, MUTED, L"刀具直径  mm", DT_LEFT);

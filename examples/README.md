@@ -1,3 +1,11 @@
-# 合成示例
+# 刀号覆盖合成示例
 
-`tool-number-demo.cls` 只用于验证刀号覆盖。运行 `../cls2nci_cli tool-number-demo.cls demo.nci 250 9000 10 --tool-number 9` 后，报告会显示 `2→9`，两个工序的 20004 和 1001 刀号字段均为 9。
+`tool-number-demo.cls` 是手写的两工序合成示例，仅供软件测试，禁止用于加工。第一工序在快速定位完成后设置进给。
+
+在 Linux 项目根目录运行 `./build.sh`，再进入 `examples/` 目录。请确认当前目录没有需要保留的 `demo.nci`，CLI 会替换同名文件。
+
+```bash
+../cls2nci_cli tool-number-demo.cls demo.nci 250 9000 10 --tool-number 9
+```
+
+报告显示 `刀号覆盖：2→9` 和多刀统一警告。生成的单文件含两个工序，原刀号分别为 2 和 7。每个工序的 20004 字段 1、9、10 和 1001 字段 4、5、6 均写为 9，切削进给仍分别为 250 和 300。

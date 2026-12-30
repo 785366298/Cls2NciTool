@@ -7,6 +7,8 @@ import os
 import random
 import re
 import resource
+import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -328,7 +330,7 @@ def check_nx_scale(folder):
     for mode, message in [("split", "按工序分文件输出。"), ("single", "单文件输出。")]:
         run = convert(source, base, ("250", "6000", "8", f"--mode={mode}", "--no-override-feed"))
         lines = run.stdout.decode().splitlines()
-        assert lines[:2] == ["v2.8  工序 4    总行数 54033    忽略 PAINT 12004",
+        assert lines[:2] == ["v2.8.1  工序 4    总行数 54033    忽略 PAINT 12004",
                              "快速移动 4    直线移动 8000    圆弧移动 11000"]
         assert "CLS 刀径 8 mm    CLS 进给 3000 mm/min（范围 100-3000）    CLS 转速 6000 rpm    刀号 3" in lines
         assert "头段名义进给 250 mm/min    切削段保留 CLS 逐段进给。  " + message in lines
@@ -405,7 +407,7 @@ END-OF-PATH
     run = convert(source, base, ("100", "1500", "10", "--mode", "separate"))
     assert not base.exists()
     assert all(s.encode() in run.stdout for s in
-               ("v2.8", "工序 2", "快速移动 1", "直线移动 3", "圆弧移动 2", "范围 100-400",
+               ("v2.8.1", "工序 2", "快速移动 1", "直线移动 3", "圆弧移动 2", "范围 100-400",
                 "最低快速移动终点 Z 1 mm", "快速移动直达低位", "工序 1  末段 Z -1 mm", "工序 2  末段 Z 0 mm",
                 "圆弧扫角", "cflg", "圆弧进给显式写值", "单文件多工序拼法", "1016", "1050", "CCLW"))
     assert run.stdout.decode().count("末段无退刀") == 2
@@ -447,7 +449,7 @@ END-OF-PATH
     failed = convert(bad, base, ("100", "1500", "10"), expect=False)
     assert b"CIRCLE" in failed.stderr and "第 3 行".encode() in failed.stderr
     assert not base.exists()
-    print("PASS CLI v2.8: two operation files, default single = explicit single, arc error protection")
+    print("PASS CLI v2.8.1: two operation files, default single = explicit single, arc error protection")
 
 
 def check_fedrat_errors(folder):
@@ -464,7 +466,7 @@ def check_fedrat_errors(folder):
     first.write_bytes(b"old")
     convert(source, base, ("250", "9000", "10", "--mode=split"), expect=False)
     assert first.read_bytes() == b"old" and not (folder / "bad_feed_2.nci").exists()
-    print("PASS CLI v2.8: invalid FEDRAT in operation 2, exact line and no output in either mode")
+    print("PASS CLI v2.8.1: invalid FEDRAT in operation 2, exact line and no output in either mode")
 
 
 def check_batch_save(folder):
@@ -491,7 +493,7 @@ def check_batch_save(folder):
     convert(source, base, ("250", "9000", "10", "--mode", "separate"))
     assert first.read_bytes() == second.read_bytes() == STRAIGHT_NCI
     assert not base.exists() and not list(folder.glob("batch*.tmp.*"))
-    print("PASS CLI v2.8: batch preflight, rollback after second rename fails, overwrite and .NCI suffix")
+    print("PASS CLI v2.8.1: batch preflight, rollback after second rename fails, overwrite and .NCI suffix")
 
 
 
@@ -577,7 +579,7 @@ END-OF-PATH
     text = convert(source, dest, ("250", "1500", "10.12345", "--mode=split")).stdout.decode()
     assert "刀径不一致" not in text and "多个 TLDATA" not in text
     assert header(folder / "tools_1.nci")["1013"][1] == b"10.1235"
-    print("PASS v2.8: independent D/S selection, Z feed modes and ties, tool geometry, clamping, rounding")
+    print("PASS v2.8.1: independent D/S selection, Z feed modes and ties, tool geometry, clamping, rounding")
 
 
 def check_full_arcs(folder):
@@ -600,7 +602,7 @@ def check_full_arcs(folder):
             assert fields[7:] == ["-1.", "250." if flag else "120.", "0"]
             x, y = ex, ey
         assert (x, y) == (13, 2)
-    print("PASS v2.8: two half-arcs per full circle/helix, endpoints, center, Z, codes and feeds")
+    print("PASS v2.8.1: two half-arcs per full circle/helix, endpoints, center, Z, codes and feeds")
 
 
 def check_large_sweep_split(folder):
@@ -627,7 +629,7 @@ def check_large_sweep_split(folder):
             assert rows[::2] == ([b"2"] if k == 1 else [b"3"]) * 2
             assert rows[1] == f"0 0 -5. 0. 0. 0. {z} -1. 100. 0".encode()
             assert rows[3] == f"0 0 {x}. {k*y}. 0. 0. -9. -1. 100. 0".encode()
-    print("PASS CLI v2.8 helix: both directions, 270 and oblique sweeps, antipode and proportional Z")
+    print("PASS CLI v2.8.1 helix: both directions, 270 and oblique sweeps, antipode and proportional Z")
 
 
 def check_rounded_arcs(folder):
@@ -656,7 +658,7 @@ def check_rounded_arcs(folder):
                 dst.unlink()
             else:
                 assert not dst.exists()
-    print("PASS CLI v2.8 rounding: round_flip, round_half, collapse, angle and radius changes, no output")
+    print("PASS CLI v2.8.1 rounding: round_flip, round_half, collapse, angle and radius changes, no output")
 
 
 def check_translated_halves(folder):
@@ -678,7 +680,7 @@ def check_translated_halves(folder):
         rows = dst.read_bytes().splitlines()
         assert "圆弧移动 200".encode() in run.stdout
         assert [(c, r) for c, r in zip(rows[::2], rows[1::2]) if c in (b"2", b"3")] == expected
-    print("PASS CLI v2.8 halves: 200 translated half circles + 200 off-grid, no duplicate segment")
+    print("PASS CLI v2.8.1 halves: 200 translated half circles + 200 off-grid, no duplicate segment")
 
 
 def check_record_modes(folder):
@@ -692,7 +694,7 @@ def check_record_modes(folder):
         report = convert(src, dst).stdout.decode()
         assert "警告：工序 1 无 TOOL PATH 名称（匿名工序）" in report
         assert dst.read_bytes().splitlines()[40:-2] == expected
-    print("PASS CLI v2.8 modal: lower case, origin, RAPID then FEDRAT, anonymous warning")
+    print("PASS CLI v2.8.1 modal: lower case, origin, RAPID then FEDRAT, anonymous warning")
 
 
 def check_errors(folder):
@@ -734,7 +736,7 @@ def check_errors(folder):
             args[i] = value
             assert b"0.0001" in convert(source, dest, args, expect=False).stderr
     assert not list(folder.glob("reject*.nci*"))
-    print("PASS v2.8: late failures including multi-tool CCLW, ranges, arc tolerance, exact lines, no output")
+    print("PASS v2.8.1: late failures including multi-tool CCLW, ranges, arc tolerance, exact lines, no output")
 
 
 def check_feed_scale(folder):
@@ -755,7 +757,7 @@ def check_feed_scale(folder):
         assert header(dst)["20004"][10:13] == [b"250.", b"100.", b"250."]
         values = [row.split()[4] for row in dst.read_bytes().split(b"\r\n")[43:-3:2]]
         assert values == [formatted(f).encode() for f in feeds]
-        print(f"PASS v2.8: {n} distinct feeds, all values, tie and range, {elapsed:.3f}s (limit 10s)")
+        print(f"PASS v2.8.1: {n} distinct feeds, all values, tie and range, {elapsed:.3f}s (limit 10s)")
 
 
 def check_long_report(folder):
@@ -766,7 +768,7 @@ def check_long_report(folder):
     assert len(text) > 4096 and text.count("末段无退刀") == 120
     assert all(f"工序 {i}  末段 Z {i} mm" in text and f"输出文件 {folder}/long_{i}.nci" in text
                for i in range(1, 121))
-    print("PASS v2.8: 120 operations, no truncation of final Z warnings or output list")
+    print("PASS v2.8.1: 120 operations, no truncation of final Z warnings or output list")
 
 
 def rejected(src, dst, line, reason):
@@ -1015,38 +1017,167 @@ def check_pipes(folder):
     print("PASS L04: closed stdout (unbuffered, default, long), rc=0, committed files, no temporary/backup files")
 
 
+def check_tool_bytes(before, after, tools, target):
+    """Only replace the six verified digit spans per operation. Preserve every separator."""
+    assert before.endswith(TAIL)
+    lines = before[:-2].split(b"\r\n")
+    assert len(lines) % 2 == 0 and not any(b"\r" in s or b"\n" in s for s in lines)
+    headers = []
+    for index in range(0, len(lines), 2):
+        code = lines[index]
+        if code == b"1050":
+            assert len(headers) < len(tools)
+            headers.append([])
+        if code not in (b"20004", b"1001"):
+            continue
+        assert headers
+        headers[-1].append(code)
+        row = lines[index+1]
+        fields = list(re.finditer(rb"\S+", row))
+        assert len(fields) == (16 if code == b"20004" else 18)
+        for number in ((10, 9, 1) if code == b"20004" else (6, 5, 4)):
+            span = fields[number-1]
+            assert span.group() == str(tools[len(headers)-1]).encode()
+            row = row[:span.start()] + str(target).encode() + row[span.end():]
+        lines[index+1] = row
+    assert headers == [[b"20004", b"1001"]] * len(tools)
+    assert after == b"\r\n".join(lines) + b"\r\n"
+
+
 def check_tool_override(folder):
     src = folder / "tool_override.cls"
     src.write_text(
-        "TOOL PATH/A\nLOAD/TOOL,2,ADJUST,2\nFEDRAT/100\n"
-        "GOTO/0,0,0\nEND-OF-PATH\n"
-        "TOOL PATH/B\nLOAD/TOOL,7,ADJUST,7\nFEDRAT/200\n"
-        "GOTO/1,0,0\nEND-OF-PATH\n")
-    plain = folder / "tool_plain.nci"
-    explicit = folder / "tool_explicit.nci"
-    override = folder / "tool_override.nci"
-    for dst, extra in [(plain, []), (explicit, ["--no-override-tool-number"]),
-                       (override, ["--tool-number", "9"])]:
-        run = subprocess.run(["./cls2nci_cli", src, dst, "250", "9000", "10", *extra],
-                             capture_output=True)
-        assert run.returncode == 0, run.stderr
-    assert plain.read_bytes() == explicit.read_bytes()
-    lines = override.read_bytes().split(b"\r\n")
-    for code, fields in ((b"20004", [0, 8, 9]), (b"1001", [3, 4, 5])):
-        row = lines[lines.index(code) + 1].split()
-        assert [row[i] for i in fields] == [b"9"] * len(fields)
-    assert "刀号覆盖：2→9" in subprocess.run(
-        ["./cls2nci_cli", src, folder / "tool_report.nci", "250", "9000", "10", "--tool-number", "9"],
-        capture_output=True, check=True).stdout.decode()
-    for bad in ("", "abc", "0", "-1", "1.5", "2147483648"):
-        dst = folder / ("bad_" + (bad or "empty") + ".nci")
-        run = subprocess.run(["./cls2nci_cli", src, dst, "250", "9000", "10",
-                              "--tool-number", bad], capture_output=True)
-        assert run.returncode == 1 and not dst.exists()
-        assert "覆盖刀具号" in run.stderr.decode()
-    print("PASS v2.8 CLI: default byte identity, six tool fields, multi-tool report and invalid values")
+        "TOOL PATH/A\nLOAD/TOOL,2,ADJUST,2\nTLDATA/MILL,10\nSPINDL/RPM,4200,CLW\n"
+        "FEDRAT/100\nGOTO/0,0,0\nEND-OF-PATH\n"
+        "TOOL PATH/B\nLOAD/TOOL,7,ADJUST,3\nTLDATA/MILL,6\nSPINDL/RPM,5700,CLW\n"
+        "FEDRAT/200\nGOTO/1,0,0\nEND-OF-PATH\n"
+        "TOOL PATH/C\nFEDRAT/300\nGOTO/3,1,0\nEND-OF-PATH\n")
+    tools = [2, 7, 7]
+    for split in (False, True):
+        dst = folder / "tool.nci"
+        paths = [folder / f"tool_{i}.nci" for i in (1, 2, 3)] if split else [dst]
+        groups = [[t] for t in tools] if split else [tools]
+
+        def output(*flags):
+            for path in paths:
+                path.unlink(missing_ok=True)
+            mode = "--mode=split" if split else "--mode=single"
+            run = convert(src, dst, ("250", "9000", "10", mode, *flags))
+            assert not run.stderr and listed_paths(run.stdout) == [os.fsencode(p) for p in paths]
+            return [p.read_bytes() for p in paths], run.stdout.decode()
+
+        baseline, report = output()
+        assert "刀号覆盖" not in report and "ADJUST 与刀号不同" in report
+        assert baseline == output("--no-override-tool-number")[0]
+        for value in (9, 2, 2147483647):
+            changed, report = output("--tool-number", str(value))
+            assert changed == output(f"--tool-number={value}")[0]
+            assert f"刀号覆盖：2→{value}" in report and "多刀号已统一" in report
+            assert "ADJUST 与刀号不同" in report and report.count(f"  T{value}  ") == len(tools)
+            for plain, forced, original in zip(baseline, changed, groups, strict=True):
+                check_tool_bytes(plain, forced, original, value)
+
+        # Prove the check detects corruption beyond the first header, even in split mode.
+        plain, forced, original = baseline[-1], changed[-1], groups[-1]
+        for marker in (b"2147483647", b"300.", b"\xb4\xd6", b"\r\n"):
+            pos = forced.rindex(marker)
+            corrupted = forced[:pos] + b"X" + forced[pos+1:]
+            try:
+                check_tool_bytes(plain, corrupted, original, value)
+            except AssertionError:
+                continue
+            raise AssertionError("undetected tool, motion, GBK or CRLF corruption")
+    print("PASS L05 CLI: every operation, all six fields, unchanged other bytes and injected corruption in both modes")
+    check_tool_errors(folder, src)
 
 
+def check_tool_errors(folder, src):
+    off, on = "--no-override-tool-number", "--override-tool-number"
+    feed, no_feed = "--override-feed", "--no-override-feed"
+    tool = "--tool-number"
+    cases = [(tool, value) for value in ("", " ", "abc", "0", "-1", "1.5", "1e-3",
+                                         "2147483647.0000000001", "2147483648", "9e308", "9"*640)]
+    cases += [(tool,), (tool + "=",), (on,)]
+    duplicates = [(tool, "0", tool, "9"), (tool, "9", tool, "0"), (tool, "9", tool, "9"),
+                  (tool, "7", tool + "=9"), (tool + "=abc", feed, tool, "9"),
+                  (tool + "=", tool + "=9"), (tool, tool, "9"), (tool, off),
+                  (tool, "abc", off), (off, tool, "9"), (tool + "=9", off),
+                  (on, tool, "9"), (tool + "=9", on), (on, off), (off, on), (off, off), (on, on)]
+    checks = [(1, "覆盖刀具号", args) for args in cases]
+    checks += [(2, "刀号覆盖选项重复或冲突", args) for args in duplicates]
+    checks += [(2, "进给覆盖选项冲突", args) for args in [(feed, no_feed), (no_feed, feed)]]
+    work = folder / "reject_tool"
+    work.mkdir()
+    dest = work / "out.nci"
+
+    def snapshot():
+        return {p.name: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in work.iterdir()}
+
+    for existing in (False, True):
+        if existing:
+            for suffix in ("", "_1", "_2", "_3"):
+                (work / f"out{suffix}.nci").write_bytes(b"old\x00\xff" + suffix.encode())
+        previous = snapshot()
+        for mode in ("--mode=single", "--mode=split"):
+            for status, reason, flags in checks:
+                run = subprocess.run(["./cls2nci_cli", src, dest, "250", "9000", "10", mode, *flags],
+                                     capture_output=True)
+                assert run.returncode == status and reason in run.stderr.decode() and not run.stdout, flags
+                assert snapshot() == previous, flags
+    # Option conflicts must be rejected before attempting to read even a missing input.
+    run = subprocess.run(["./cls2nci_cli", work / "missing.cls", dest, "250", "9000", "10",
+                          tool, "0", tool, "9"], capture_output=True)
+    assert run.returncode == 2 and "重复或冲突" in run.stderr.decode() and snapshot() == previous
+    print(f"PASS M02: {4 * len(checks)} invalid or conflicting calls, single/split, no creation or overwrite")
+
+
+def check_tool_notation(folder):
+    for doc in ("README.md", "MAPPING.md"):
+        text = Path(doc).read_text(encoding="utf-8")
+        assert all(example in text for example in ("1.0", "1e2", "1.5", "1e-3", "恰为"))
+    src, dst = folder / "notation.cls", folder / "notation.nci"
+    body = "FEDRAT/120\nGOTO/1,0,0\nEND-OF-PATH\n"
+    args = ("250", "9000", "10")
+    src.write_text(body)
+    convert(src, dst, (*args, "--override-feed"))
+    plain = dst.read_bytes()
+    for value, expected in (("1.0", 1), ("2.", 2), ("1e2", 100), ("+09", 9), ("2.147483647e9", 2147483647)):
+        src.write_text(f"LOAD/TOOL,{value},ADJUST,{value}\n" + body)
+        convert(src, dst, (*args, "--override-feed"))
+        loaded = dst.read_bytes()
+        check_tool_bytes(plain, loaded, [1], expected)
+        src.write_text(body)
+        convert(src, dst, (*args, "--tool-number", value, "--override-feed"))
+        assert dst.read_bytes() == loaded
+    for value in ("1.5", "1e-3", "2147483647.0000000001"):
+        src.write_text(f"LOAD/TOOL,{value},ADJUST,1\n" + body)
+        failed = convert(src, dst, (*args, "--tool-number", "9"), expect=False)
+        assert "第 1 行" in failed.stderr.decode() and b"LOAD" in failed.stderr and dst.read_bytes() == loaded
+    print("PASS L03: exact integer decimals and exponents agree with LOAD, fractional values fail")
+
+
+def check_demo(folder):
+    # Run the command copied from the README in an isolated copy of the example.
+    work = folder / "demo"
+    examples = work / "examples"
+    examples.mkdir(parents=True)
+    shutil.copyfile("examples/tool-number-demo.cls", examples / "tool-number-demo.cls")
+    (work / "cls2nci_cli").symlink_to(Path("cls2nci_cli").resolve())
+    readme = Path("examples/README.md").read_text(encoding="utf-8")
+    assert "合成示例" in readme
+    command, = re.findall(r"^(\.\./cls2nci_cli .+)$", readme, re.MULTILINE)
+    args = shlex.split(command)
+    assert args == ["../cls2nci_cli", "tool-number-demo.cls", "demo.nci", "250", "9000", "10", "--tool-number", "9"]
+    run = subprocess.run(args, cwd=examples, capture_output=True, check=True)
+    assert "刀号覆盖：2→9" in run.stdout.decode() and "多刀号已统一" in run.stdout.decode()
+    forced = (examples / "demo.nci").read_bytes()
+    src = examples / args[1]
+    plain = work / "plain.nci"
+    convert(src, plain)
+    check_tool_bytes(plain.read_bytes(), forced, [2, 7], 9)
+    assert b"0\r\n0 0. 0. 5. -2. 0\r\n1\r\n0 0. 0. 0. 250. 0\r\n" in forced
+    assert b"1\r\n0 1. 0. 0. 300. 3300\r\n" in forced
+    print("PASS L01: documented synthetic demo command, both feeds and both sets of six fields")
 
 
 if __name__ == "__main__":
@@ -1078,3 +1209,5 @@ if __name__ == "__main__":
         check_path_components(Path(work))
         check_pipes(Path(work))
         check_tool_override(Path(work))
+        check_tool_notation(Path(work))
+        check_demo(Path(work))

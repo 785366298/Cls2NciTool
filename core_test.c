@@ -208,6 +208,11 @@ static void tool_change_test(void) {
         "TOOL PATH/A\nTLDATA/MILL,10\nSPINDL/RPM,1500,CLW\nFEDRAT/100\nGOTO/0,0,0\nEND-OF-PATH\n"
         "TOOL PATH/B\nTLDATA/MILL,6\nLOAD/TOOL,7,ADJUST,3\nSPINDL/RPM,2000,CLW\n"
         "FEDRAT/200\nGOTO/1,0,0\nEND-OF-PATH";
+    /* The GUI fills the box from the scan, even if only later operations have LOAD. */
+    CHECK(nci_scan(cls, sizeof cls - 1, &report, &error));
+    CHECK(!strcmp(report.cls_tool, "1") && report.multiple_tools);
+    nci_free_report(&report);
+    puts("PASS L02: first operation without LOAD scans as 1 even with a later explicit tool");
     NciOptions options = {{"250", "9999", "12"}, 0, NCI_SINGLE_FILE, 0, NULL};
     NciBuffers outputs = {0};
     CHECK(nci_convert_v2(cls, sizeof cls - 1, &options, &outputs, &report, &error));
@@ -229,44 +234,79 @@ static void tool_change_test(void) {
     puts("PASS v2.7: per-operation tool, diameter and rpm in merged headers, warnings");
 }
 
+/* Rebuild the expected bytes in the disposable baseline. These fixtures use
+   one-digit tools. The CLI suite also checks replacements of different widths. */
+static void check_tool_bytes(NciBuffer *base, const NciBuffer *changed, const char *original, char target) {
+    size_t op = 0;
+    int headers = 0;
+    CHECK(strlen(base->data) == base->size && base->size == changed->size);
+    for (char *code = base->data; *code; ) {
+        char *end = strstr(code, "\r\n");
+        CHECK(end);
+        char *row = end + 2;
+        end = strstr(row, "\r\n");
+        CHECK(end);
+        if (!strncmp(code, "1050\r\n", 6)) {
+            CHECK((!op || headers == 2) && original[op]);
+            ++op;
+            headers = 0;
+        } else if (!strncmp(code, "20004\r\n", 7) || !strncmp(code, "1001\r\n", 6)) {
+            int tool_table = *code == '2';
+            CHECK(op && headers == (tool_table ? 0 : 1));
+            ++headers;
+            int field = 0;
+            while (row < end) {
+                char *next = row + strcspn(row, " \r\n");
+                CHECK(next > row && next <= end);
+                ++field;
+                if (tool_table ? (field == 1 || field == 9 || field == 10) : (field >= 4 && field <= 6)) {
+                    CHECK(next == row + 1 && *row == original[op-1]);
+                    *row = target;
+                }
+                row = next + 1;
+            }
+            CHECK(field == (tool_table ? 16 : 18));
+        }
+        code = end + 2;
+    }
+    CHECK(op == strlen(original) && headers == 2);
+    CHECK(!memcmp(base->data, changed->data, base->size));
+}
+
 static void tool_override_test(void) {
     const char cls[] =
-        "TOOL PATH/A\nLOAD/TOOL,2,ADJUST,2\nFEDRAT/100\n"
-        "GOTO/0,0,0\nEND-OF-PATH\n"
-        "TOOL PATH/B\nLOAD/TOOL,7,ADJUST,7\nFEDRAT/200\n"
-        "GOTO/1,0,0\nEND-OF-PATH\n";
-    NciOptions plain = {{"250", "9000", "10"}, 0, NCI_SINGLE_FILE, 0, NULL};
-    NciOptions forced = {{"250", "9000", "10"}, 0, NCI_SINGLE_FILE, 1, "9"};
-    NciBuffers outputs = {0};
-    CHECK(nci_convert_v2(cls, sizeof cls - 1, &plain, &outputs, &report, &error));
-    CHECK(outputs.count == 1 && strstr(outputs.items[0].data,
-          "20004\r\n2 19 5 1 10. 0.2 0. 0. 2 2 ") &&
-          strstr(outputs.items[0].data, "1001\r\n0 100 2 7 7 7 "));
-    nci_free_all(&outputs);
-    nci_free_report(&report);
-    CHECK(nci_convert_v2(cls, sizeof cls - 1, &forced, &outputs, &report, &error));
-    CHECK(outputs.count == 1 && report.override_tool && report.tool_override_multiple);
-    CHECK(strstr(outputs.items[0].data,
-          "20004\r\n9 19 5 1 10. 0.2 0. 0. 9 9 ") &&
-          strstr(outputs.items[0].data, "1001\r\n0 100 2 9 9 9 "));
-    CHECK(!strstr(outputs.items[0].data,
-                  "20004\r\n2 19 5 1 10. 0.2 0. 0. 2 2 ") &&
-          !strstr(outputs.items[0].data, "1001\r\n0 100 2 7 7 7 "));
-    wchar_t summary[NCI_REPORT_SIZE];
-    nci_report_text(&report, summary);
-    CHECK(wcsstr(summary, L"刀号覆盖：2→9") &&
-          wcsstr(summary, L"多刀号已统一"));
-    nci_free_all(&outputs);
-    nci_free_report(&report);
-    const char *bad[] = {"", "abc", "0", "-1", "1.5", "2147483648"};
+        "TOOL PATH/A\nLOAD/TOOL,2,ADJUST,2\nFEDRAT/100\nGOTO/0,0,0\nEND-OF-PATH\n"
+        "TOOL PATH/B\nLOAD/TOOL,7,ADJUST,3\nFEDRAT/200\nGOTO/1,0,0\nEND-OF-PATH\n"
+        "TOOL PATH/C\nFEDRAT/300\nGOTO/3,1,0\nEND-OF-PATH\n";
+    NciBuffers outputs = {0}, baseline = {0};
+    for (int split = 0; split <= 1; ++split) {
+        NciOutputMode mode = split ? NCI_SPLIT_OPERATIONS : NCI_SINGLE_FILE;
+        NciOptions plain = {defaults, 0, mode, 0, "ignored when unchecked"};
+        NciOptions forced = {defaults, 0, mode, 1, "9"};
+        CHECK(nci_convert_v2(cls, sizeof cls - 1, &plain, &baseline, &report, &error));
+        CHECK(!report.override_tool && baseline.count == (split ? 3u : 1u));
+        nci_free_report(&report);
+        CHECK(nci_convert_v2(cls, sizeof cls - 1, &forced, &outputs, &report, &error));
+        CHECK(outputs.count == baseline.count && report.override_tool && report.tool_override_multiple);
+        CHECK(report.inherited_tool && report.load_adjust_mismatch);
+        for (size_t i = 0; i < outputs.count; ++i)
+            check_tool_bytes(&baseline.items[i], &outputs.items[i], split ? (i ? "7" : "2") : "277", '9');
+        CHECK(wcsstr(report.text, L"刀号覆盖：2→9") && wcsstr(report.text, L"多刀号已统一"));
+        nci_free_all(&baseline);
+        nci_free_all(&outputs);
+        nci_free_report(&report);
+    }
+    puts("PASS L05 core: all six fields per operation and all other bytes, single and split");
+
+    const char *bad[] = {"", "abc", "0", "-1", "1.5", "1e-3", "2147483647.0000000001", "2147483648"};
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
-        NciOptions invalid = {{"250", "9000", "10"}, 0, NCI_SINGLE_FILE, 1, bad[i]};
+        NciOptions invalid = {defaults, 0, NCI_SINGLE_FILE, 1, bad[i]};
         CHECK(!nci_convert_v2(cls, sizeof cls - 1, &invalid, &outputs, &report, &error));
         CHECK(!outputs.items && !outputs.count && error.line == 0 &&
               wcsstr(error.message, L"覆盖刀具号"));
         nci_free_report(&report);
     }
-    puts("PASS v2.8 tool override: six fields, multi-tool warning, invalid value family");
+    puts("PASS v2.8.1 tool override: multi-tool warning, invalid value family");
 }
 
 static void v2_arc_operation_test(void) {
@@ -383,7 +423,7 @@ static void modal_test(void) {
     CHECK(!strcmp(report.cls_feed_min, "75") && !strcmp(report.cls_feed_max, "100"));
     nci_free_report(&report);
     CHECK(nci_convert_v2(src, sizeof src - 1, &opts, &outputs, &report, &error));
-    CHECK(report.anonymous_operation && wcsstr(report.text, L"v2.8") && wcsstr(report.text, L"匿名工序"));
+    CHECK(report.anonymous_operation && wcsstr(report.text, L"v2.8.1") && wcsstr(report.text, L"匿名工序"));
     CHECK(strstr(outputs.items[0].data, "1\r\n0 0. 0. 1. 100. 3300\r\n1\r\n0 0. 0. 0. 100. 0\r\n"));
     CHECK(strstr(outputs.items[0].data, "0\r\n0 1. 0. 2. -2. 0\r\n1\r\n0 1. 0. 1. 75. 0\r\n"
                  "2\r\n0 0 0. -1. 0. 0. 0. -1. 75. 0\r\n"));

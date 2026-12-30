@@ -928,7 +928,7 @@ static int validate_params(Work *w, NciError *e) {
         if (!w->options.tool_number ||
             !parse_tool_number((Span){w->options.tool_number, strlen(w->options.tool_number)},
                                w->output_tool))
-            return ERROR_AT(e, 0, L"覆盖刀具号须为 1 至 2147483647 的正整数，不接受空值、负数、小数或 0。");
+            return ERROR_AT(e, 0, L"覆盖刀具号须为 1 至 2147483647 的正整数，展开指数后数值必须恰为整数。");
     }
     measure(w->output_feed); rpm_format(w->output_rpm); measure(w->output_diameter);
     return 1;
@@ -1068,7 +1068,7 @@ static void display_measure(Text *t, const char *s) {
 static size_t render_report(const Work *w, wchar_t *dest, size_t capacity) {
     const NciReport *r = w->report;
     Text t = {dest, capacity, 0};
-    wide(&t, L"v2.8  工序 "); count(&t, r->operations);
+    wide(&t, L"v2.8.1  工序 "); count(&t, r->operations);
     wide(&t, L"    总行数 "); count(&t, r->lines);
     wide(&t, L"    忽略 PAINT "); count(&t, r->paint);
     wide(&t, L"\r\n快速移动 "); count(&t, r->rapid);
