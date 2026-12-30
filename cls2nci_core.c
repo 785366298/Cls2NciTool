@@ -341,6 +341,7 @@ typedef struct {
     int writing;
     NciOptions options;
     char output_feed[NCI_NUM_SIZE], output_rpm[NCI_NUM_SIZE], output_diameter[NCI_NUM_SIZE];
+    char output_tool[NCI_NUM_SIZE];
     char tool_text[NCI_NUM_SIZE]; /* Current LOAD persists across operations. */
     NciReport *report;
     NciError *error;
@@ -406,6 +407,7 @@ static const char *header_rpm(const Operation *op, const Work *w) {
    headers after the entire input has passed validation. */
 static int write_header(Operation *op, Work *w) {
     const char *diameter = header_diameter(op, w), *rpm = header_rpm(op, w);
+    const char *tool = w->options.override_tool ? w->output_tool : op->tool;
     int64_t max_corner = units(diameter) / 2;
     if (units(op->corner) > max_corner) {
         format_units(op->corner, max_corner);
@@ -428,13 +430,13 @@ static int write_header(Operation *op, Work *w) {
         "1029\r\n0. 0. 0. 0. 0. 0. 0. 0. 0. 0 0\r\n"
         "1020\r\n0. 0. 0. 0. 0. 0. 0 0. 0. 0. 0. 0 10000 NONE\r\n"
         "20001\r\n\xb4\xd6\xc6\xa4\xb5\xb6\r\n20002\r\n\r\n20003\r\n\r\n"
-        "20004\r\n", op->tool, " 19 5 1 ", diameter, " ", op->corner,
-        " 0. 0. ", op->tool, " ", op->tool, " ", w->output_feed, " ",
+        "20004\r\n", tool, " 19 5 1 ", diameter, " ", op->corner,
+        " 0. 0. ", tool, " ", tool, " ", w->output_feed, " ",
         down, " ", up, " ", rpm,
         " 1 2\r\n20006\r\n0 0. 0. 0. 0. 0. 0. 0.\r\n"
         "20007\r\n0. ", op->length, " 77. 76. 25. 50. 25. 0 0. 0. 1\r\n"
-        "20008\r\n0. 0. 1. 0 0. 0. 0 0. 0.\r\n1001\r\n0 100 2 ", op->tool,
-        " ", op->tool, " ", op->tool, " 0 ", rpm, " ", w->output_feed,
+        "20008\r\n0. 0. 1. 0 0. 0. 0 0. 0.\r\n1001\r\n0 100 2 ", tool,
+        " ", tool, " ", tool, " 0 ", rpm, " ", w->output_feed,
         " 1 ", op->first[0], " ", op->first[1], " ", op->first[2],
         " 0. 0. 0. 0 0.\r\n", op->bytes.data, NULL};
     NciBuffer complete = {0};
@@ -922,6 +924,12 @@ static int validate_params(Work *w, NciError *e) {
                                      i == 2 ? "1000" : "100000"))
             return ERROR_AT(e, 0, why[i]);
     }
+    if (w->options.override_tool) {
+        if (!w->options.tool_number ||
+            !parse_tool_number((Span){w->options.tool_number, strlen(w->options.tool_number)},
+                               w->output_tool))
+            return ERROR_AT(e, 0, L"覆盖刀具号须为 1 至 2147483647 的正整数，不接受空值、负数、小数或 0。");
+    }
     measure(w->output_feed); rpm_format(w->output_rpm); measure(w->output_diameter);
     return 1;
 }
@@ -935,6 +943,12 @@ static void warnings(Work *w) {
     r->rpm_changed = *r->cls_rpm && !r->multiple_rpms && strcmp(r->cls_rpm, w->output_rpm);
     r->feed_changed = r->override_feed &&
         (r->multiple_feeds || w->feeds.best.key != units(w->output_feed));
+    r->override_tool = w->options.override_tool;
+    if (r->override_tool) {
+        strcpy(r->tool_override_from, r->cls_tool);
+        strcpy(r->tool_override_to, w->output_tool);
+        r->tool_override_multiple = r->multiple_tools;
+    }
 }
 static void free_ops(Work *w) {
     for (size_t i = 0; i < w->op_count; ++i) {
@@ -1022,7 +1036,7 @@ int nci_convert(const char *src, size_t size, const NciParams *params,
     if (!output) return ERROR_AT(error, 0, L"缺少输出缓冲区。");
     *output = (NciBuffer){0};
     if (!params) return ERROR_AT(error, 0, L"缺少输入或参数。");
-    NciOptions options = {*params, 1, NCI_SINGLE_FILE};
+    NciOptions options = {*params, 1, NCI_SINGLE_FILE, 0, NULL};
     NciBuffers all = {0};
     if (!nci_convert_v2(src, size, &options, &all, report, error)) return 0;
     if (all.count != 1) { nci_free_report(report); nci_free_all(&all); return ERROR_AT(error, 0, L"多工序输出失败。"); }
@@ -1054,7 +1068,7 @@ static void display_measure(Text *t, const char *s) {
 static size_t render_report(const Work *w, wchar_t *dest, size_t capacity) {
     const NciReport *r = w->report;
     Text t = {dest, capacity, 0};
-    wide(&t, L"v2.7  工序 "); count(&t, r->operations);
+    wide(&t, L"v2.8  工序 "); count(&t, r->operations);
     wide(&t, L"    总行数 "); count(&t, r->lines);
     wide(&t, L"    忽略 PAINT "); count(&t, r->paint);
     wide(&t, L"\r\n快速移动 "); count(&t, r->rapid);
@@ -1072,6 +1086,14 @@ static size_t render_report(const Work *w, wchar_t *dest, size_t capacity) {
         wide(&t, r->multiple_tools ? L"    首工序刀号 " : L"    刀号 ");
         narrow(&t, r->cls_tool);
         if (r->multiple_tools) wide(&t, L"（后续工序有换刀）");
+    }
+    if (r->override_tool) {
+        wide(&t, L"\r\n刀号覆盖：");
+        narrow(&t, r->tool_override_from);
+        wide(&t, L"→");
+        narrow(&t, r->tool_override_to);
+        if (r->tool_override_multiple)
+            wide(&t, L"    警告：多刀号已统一为覆盖值。");
     }
     if (*r->feed) {
         wide(&t, L"\r\n头段名义进给 "); display_measure(&t, r->feed); wide(&t, L" mm/min");
@@ -1093,7 +1115,8 @@ static size_t render_report(const Work *w, wchar_t *dest, size_t capacity) {
         display_measure(&t, op->previous[2]); wide(&t, L" mm");
         if (!op->last_rapid) wide(&t, L"（警告：末段无退刀）");
         if (w->writing) {
-            wide(&t, L"  T"); narrow(&t, op->tool);
+            wide(&t, L"  T");
+            narrow(&t, r->override_tool ? r->tool_override_to : op->tool);
             wide(&t, L"  刀径 "); display_measure(&t, header_diameter(op, w));
             wide(&t, L" mm  转速 "); narrow(&t, header_rpm(op, w)); wide(&t, L" rpm");
         }

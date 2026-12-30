@@ -21,6 +21,9 @@ typedef struct {
     NciParams values;
     int override_feed;
     NciOutputMode mode;
+    /* When set, replace every operation's LOAD-derived tool number. */
+    int override_tool;
+    const char *tool_number;
 } NciOptions;
 
 typedef struct {
@@ -41,6 +44,8 @@ typedef struct {
     int multiple_feeds, multiple_rpms, multiple_diameters, multiple_tools;
     int diameter_changed, feed_changed, rpm_changed;
     int load_adjust_mismatch, inherited_tool, spindle_direction_unknown;
+    int override_tool, tool_override_multiple;
+    char tool_override_from[NCI_NUM_SIZE], tool_override_to[NCI_NUM_SIZE];
     int low_rapid, missing_retract, missing_diameter, missing_rpm, corner_clamped;
     int anonymous_operation;
     char min_rapid_z[NCI_NUM_SIZE];

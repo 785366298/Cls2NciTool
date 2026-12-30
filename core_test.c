@@ -144,7 +144,7 @@ static void v2_fedrat_form_test(void) {
         "TOOL PATH/ROUGH_03\n"
         "FEDRAT/4444.0000\nGOTO/0,0,0\n"
         "FEDRAT/MMPM,5555.0000\nGOTO/0,1,0\nEND-OF-PATH\n";
-    NciOptions options = {{"250", "9000", "10"}, 0, NCI_SPLIT_OPERATIONS};
+    NciOptions options = {{"250", "9000", "10"}, 0, NCI_SPLIT_OPERATIONS, 0, NULL};
     NciBuffers outputs = {0};
     CHECK(nci_convert_v2(cls, sizeof cls - 1, &options, &outputs, &report, &error));
     CHECK(outputs.count == 2 && report.operations == 2 && report.rapid == 1 && report.linear == 4 && report.paint == 3);
@@ -171,7 +171,7 @@ static void nx_operations_test(void) {
         "TOOL PATH/ROUGH 03-A,TOOL,D10\nTLDATA/MILL,10,0,75,0,0\r\n"
         "MSYS/0,0,0,1,0,0,0,1,0\nSPINDL/RPM,1500,CLW\n"
         "FEDRAT/MMPM,300\nGOTO/0,2,2\nEND-OF-PATH";
-    NciOptions options = {{"250", "1500", "10"}, 0, NCI_SPLIT_OPERATIONS};
+    NciOptions options = {{"250", "1500", "10"}, 0, NCI_SPLIT_OPERATIONS, 0, NULL};
     NciBuffers outputs = {0};
     wchar_t summary[NCI_REPORT_SIZE];
     CHECK(nci_scan(cls, sizeof cls - 1, &report, &error));
@@ -208,7 +208,7 @@ static void tool_change_test(void) {
         "TOOL PATH/A\nTLDATA/MILL,10\nSPINDL/RPM,1500,CLW\nFEDRAT/100\nGOTO/0,0,0\nEND-OF-PATH\n"
         "TOOL PATH/B\nTLDATA/MILL,6\nLOAD/TOOL,7,ADJUST,3\nSPINDL/RPM,2000,CLW\n"
         "FEDRAT/200\nGOTO/1,0,0\nEND-OF-PATH";
-    NciOptions options = {{"250", "9999", "12"}, 0, NCI_SINGLE_FILE};
+    NciOptions options = {{"250", "9999", "12"}, 0, NCI_SINGLE_FILE, 0, NULL};
     NciBuffers outputs = {0};
     CHECK(nci_convert_v2(cls, sizeof cls - 1, &options, &outputs, &report, &error));
     CHECK(outputs.count == 1 && report.multiple_tools && !report.inherited_tool);
@@ -229,6 +229,46 @@ static void tool_change_test(void) {
     puts("PASS v2.7: per-operation tool, diameter and rpm in merged headers, warnings");
 }
 
+static void tool_override_test(void) {
+    const char cls[] =
+        "TOOL PATH/A\nLOAD/TOOL,2,ADJUST,2\nFEDRAT/100\n"
+        "GOTO/0,0,0\nEND-OF-PATH\n"
+        "TOOL PATH/B\nLOAD/TOOL,7,ADJUST,7\nFEDRAT/200\n"
+        "GOTO/1,0,0\nEND-OF-PATH\n";
+    NciOptions plain = {{"250", "9000", "10"}, 0, NCI_SINGLE_FILE, 0, NULL};
+    NciOptions forced = {{"250", "9000", "10"}, 0, NCI_SINGLE_FILE, 1, "9"};
+    NciBuffers outputs = {0};
+    CHECK(nci_convert_v2(cls, sizeof cls - 1, &plain, &outputs, &report, &error));
+    CHECK(outputs.count == 1 && strstr(outputs.items[0].data,
+          "20004\r\n2 19 5 1 10. 0.2 0. 0. 2 2 ") &&
+          strstr(outputs.items[0].data, "1001\r\n0 100 2 7 7 7 "));
+    nci_free_all(&outputs);
+    nci_free_report(&report);
+    CHECK(nci_convert_v2(cls, sizeof cls - 1, &forced, &outputs, &report, &error));
+    CHECK(outputs.count == 1 && report.override_tool && report.tool_override_multiple);
+    CHECK(strstr(outputs.items[0].data,
+          "20004\r\n9 19 5 1 10. 0.2 0. 0. 9 9 ") &&
+          strstr(outputs.items[0].data, "1001\r\n0 100 2 9 9 9 "));
+    CHECK(!strstr(outputs.items[0].data,
+                  "20004\r\n2 19 5 1 10. 0.2 0. 0. 2 2 ") &&
+          !strstr(outputs.items[0].data, "1001\r\n0 100 2 7 7 7 "));
+    wchar_t summary[NCI_REPORT_SIZE];
+    nci_report_text(&report, summary);
+    CHECK(wcsstr(summary, L"刀号覆盖：2→9") &&
+          wcsstr(summary, L"多刀号已统一"));
+    nci_free_all(&outputs);
+    nci_free_report(&report);
+    const char *bad[] = {"", "abc", "0", "-1", "1.5", "2147483648"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        NciOptions invalid = {{"250", "9000", "10"}, 0, NCI_SINGLE_FILE, 1, bad[i]};
+        CHECK(!nci_convert_v2(cls, sizeof cls - 1, &invalid, &outputs, &report, &error));
+        CHECK(!outputs.items && !outputs.count && error.line == 0 &&
+              wcsstr(error.message, L"覆盖刀具号"));
+        nci_free_report(&report);
+    }
+    puts("PASS v2.8 tool override: six fields, multi-tool warning, invalid value family");
+}
+
 static void v2_arc_operation_test(void) {
     const char cls[] =
         "TOOL PATH/PLANAR_MILL_2\nTLDATA/MILL,10\nLOAD/TOOL,2,ADJUST,2\nSPINDL/RPM,1500,CLW\n"
@@ -236,7 +276,7 @@ static void v2_arc_operation_test(void) {
         "CIRCLE/0,0,0,0,0,1,1\nGOTO/0,-1,-0.5\n"
         "CIRCLE/0,0,0,0,0,-1,1\nGOTO/1,0,-1\nEND-OF-PATH\n"
         "TOOL PATH/ROUGH_03\nFEDRAT/MMPM,200\nGOTO/0,0,0\nEND-OF-PATH\n";
-    NciOptions options = {{"100", "1500", "10"}, 0, NCI_SPLIT_OPERATIONS};
+    NciOptions options = {{"100", "1500", "10"}, 0, NCI_SPLIT_OPERATIONS, 0, NULL};
     NciBuffers outputs = {0};
     CHECK(nci_convert_v2(cls, sizeof cls - 1, &options, &outputs, &report, &error));
     CHECK(outputs.count == 2 && report.operations == 2 && report.rapid == 1 &&
@@ -269,7 +309,7 @@ static void arc_direction_and_split_test(void) {
         "CIRCLE/0,0,0,0,0,-1,1\nGOTO/1,0,-4\n"
         /* +Z from (1,0) to (0,1) is a 270 degree clockwise sweep. */
         "CIRCLE/0,0,0,0,0,1,1\nGOTO/0,1,10\nEND-OF-PATH";
-    NciOptions options = {{"100", "1500", "10"}, 0, NCI_SINGLE_FILE};
+    NciOptions options = {{"100", "1500", "10"}, 0, NCI_SINGLE_FILE, 0, NULL};
     NciBuffers outputs = {0};
     CHECK(nci_convert_v2(cls, sizeof cls - 1, &options, &outputs, &report, &error));
     CHECK(outputs.count == 1 && report.rapid == 1 && report.linear == 1 && report.arc == 4);
@@ -292,7 +332,7 @@ static void v2_arc_reject_test(void) {
         "FEDRAT/MMPM,100\nGOTO/1,0,0\nCIRCLE/0,0,0,0,0,1,1\nEND-OF-PATH"
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
-        NciOptions options = {{"100", "1500", "10"}, 0, NCI_SINGLE_FILE};
+        NciOptions options = {{"100", "1500", "10"}, 0, NCI_SINGLE_FILE, 0, NULL};
         NciBuffers outputs = {0};
         CHECK(!nci_convert_v2(bad[i], strlen(bad[i]), &options, &outputs, &report, &error));
         CHECK(!outputs.items && !outputs.count && error.line > 0);
@@ -334,7 +374,7 @@ static void modal_test(void) {
         "fedrat/100\ngoto/0,0,1\ngoto/0,0,0\nend-of-path\n"
         "tool path/Mixed_Case\nRaPiD\nFedrat/25\npaint/Mixed_Case\nfedrat/75\n"
         "goto/1,0,2\ngoto/1,0,1\ncircle/0,0,0,0,0,1,1\ngoto/0,-1,0\nend-of-path";
-    NciOptions opts = {defaults, 0, NCI_SINGLE_FILE};
+    NciOptions opts = {defaults, 0, NCI_SINGLE_FILE, 0, NULL};
     NciBuffers outputs = {0};
     CHECK(nci_scan(src, sizeof src - 1, &report, &error));
     CHECK(report.anonymous_operation && report.paint == 1 && report.operations == 2);
@@ -343,7 +383,7 @@ static void modal_test(void) {
     CHECK(!strcmp(report.cls_feed_min, "75") && !strcmp(report.cls_feed_max, "100"));
     nci_free_report(&report);
     CHECK(nci_convert_v2(src, sizeof src - 1, &opts, &outputs, &report, &error));
-    CHECK(report.anonymous_operation && wcsstr(report.text, L"v2.7") && wcsstr(report.text, L"匿名工序"));
+    CHECK(report.anonymous_operation && wcsstr(report.text, L"v2.8") && wcsstr(report.text, L"匿名工序"));
     CHECK(strstr(outputs.items[0].data, "1\r\n0 0. 0. 1. 100. 3300\r\n1\r\n0 0. 0. 0. 100. 0\r\n"));
     CHECK(strstr(outputs.items[0].data, "0\r\n0 1. 0. 2. -2. 0\r\n1\r\n0 1. 0. 1. 75. 0\r\n"
                  "2\r\n0 0 0. -1. 0. 0. 0. -1. 75. 0\r\n"));
@@ -671,6 +711,7 @@ int main(void) {
     v2_fedrat_form_test();
     nx_operations_test();
     tool_change_test();
+    tool_override_test();
     v2_arc_operation_test();
     arc_direction_and_split_test();
     v2_arc_reject_test();

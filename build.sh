@@ -73,12 +73,12 @@ fi
 python3 - "$build/Cls2NciTool.exe" <<'PY'
 import pathlib, sys
 pe = pathlib.Path(sys.argv[1]).read_bytes()
-if b'<assemblyIdentity version="2.7.0.0"' not in pe:
-    raise SystemExit("Missing v2.7 assembly identity")
-for label in ("CLS 转 NCI 工具 v2.7", "v2.7  工序 ", "输出目录不存在。", "输出文件 ", "正在转换"):
+if b'<assemblyIdentity version="2.8.0.0"' not in pe:
+    raise SystemExit("Missing v2.8 assembly identity")
+for label in ("CLS 转 NCI 工具 v2.8", "v2.8  工序 ", "刀具号", "覆盖刀具号", "输出目录不存在。", "输出文件 ", "正在转换"):
     if label.encode("utf-16-le") not in pe:
         raise SystemExit(f"Missing GUI string: {label}")
-print("PASS PE: v2.7 window title, report, busy and output messages (UTF-16LE)")
+print("PASS PE: v2.8 window title, report, busy and output messages (UTF-16LE)")
 PY
 mv -f -- "$build/Cls2NciTool.exe" ./Cls2NciTool.exe
 echo "PASS PE x64 GUI: $dlls"

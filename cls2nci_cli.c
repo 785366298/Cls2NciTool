@@ -150,7 +150,7 @@ static int print_output_path(const char *path) {
     return putchar('\n') != EOF;
 }
 static void usage(void) {
-    fputs("用法：cls2nci_cli 输入.cls 输出.nci 进给 转速 刀径 [--override-feed] [--mode separate|single]\n", stderr);
+    fputs("用法：cls2nci_cli 输入.cls 输出.nci 进给 转速 刀径 [--override-feed] [--tool-number N] [--mode separate|single]\n", stderr);
 }
 int main(int argc, char **argv) {
     /* A closed report consumer must never interrupt a commit or rollback. */
@@ -166,10 +166,25 @@ int main(int argc, char **argv) {
     if (!setlocale(LC_CTYPE, "C.UTF-8")) setlocale(LC_CTYPE, "");
     if (argc < 6) { usage(); return 2; }
     int override_feed = 0;
+    int override_tool = 0;
+    const char *tool_number = NULL;
     NciOutputMode mode = NCI_SINGLE_FILE;
     for (int i = 6; i < argc; ++i) {
         if (!strcmp(argv[i], "--override-feed")) override_feed = 1;
         else if (!strcmp(argv[i], "--no-override-feed")) override_feed = 0;
+        else if (!strcmp(argv[i], "--tool-number")) {
+            override_tool = 1;
+            tool_number = i + 1 < argc ? argv[++i] : "";
+        } else if (!strncmp(argv[i], "--tool-number=", 14)) {
+            override_tool = 1;
+            tool_number = argv[i] + 14;
+        } else if (!strcmp(argv[i], "--override-tool-number")) {
+            override_tool = 1;
+            if (!tool_number) tool_number = "";
+        } else if (!strcmp(argv[i], "--no-override-tool-number")) {
+            override_tool = 0;
+            tool_number = NULL;
+        }
         else if (!strcmp(argv[i], "--single")) mode = NCI_SINGLE_FILE;
         else if (!strcmp(argv[i], "--mode=single")) mode = NCI_SINGLE_FILE;
         else if (!strcmp(argv[i], "--mode=separate") || !strcmp(argv[i], "--mode=split")) mode = NCI_SPLIT_OPERATIONS;
@@ -185,7 +200,8 @@ int main(int argc, char **argv) {
     const char *read_error;
     char *source = read_source(argv[1], &size, &source_info, &read_error);
     if (!source) { fputs(read_error, stderr); return 1; }
-    NciOptions options = {{argv[3], argv[4], argv[5]}, override_feed, mode};
+    NciOptions options = {{argv[3], argv[4], argv[5]}, override_feed, mode,
+                          override_tool, tool_number};
     NciBuffers outputs = {0}; NciReport report; NciError error;
     int ok = nci_convert_v2(source, size, &options, &outputs, &report, &error);
     free(source);

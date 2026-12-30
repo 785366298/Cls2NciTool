@@ -10,7 +10,7 @@
 #include "cls2nci_core.h"
 #include "output_batch.h"
 
-#define TITLE L"CLS 转 NCI 工具 v2.7"
+#define TITLE L"CLS 转 NCI 工具 v2.8"
 #define APP_CLASS L"Cls2NciTool.Main"
 #define WM_CONFIRM_REPLACE (WM_APP + 1)
 #define WM_JOB_DONE (WM_APP + 2)
@@ -24,9 +24,10 @@
 #define BAD RGB(178,52,38)
 #define AMBER RGB(155,87,5)
 
-enum { WIDTH = 780, HEIGHT = 562, PATH_CAP = 32768 };
+enum { WIDTH = 780, HEIGHT = 620, PATH_CAP = 32768 };
 enum { ID_OPEN = 101, ID_SAVE, ID_CONVERT, ID_SOURCE, ID_OUTPUT,
-       ID_FEED, ID_RPM, ID_DIAMETER, ID_REPORT, ID_MODE_SPLIT, ID_MODE_SINGLE, ID_OVERRIDE };
+       ID_FEED, ID_RPM, ID_DIAMETER, ID_TOOL_NUMBER, ID_REPORT,
+       ID_MODE_SPLIT, ID_MODE_SINGLE, ID_OVERRIDE, ID_OVERRIDE_TOOL };
 enum Status { WAITING, SCANNED, SAVED, WARNING, FAILED, CANCELLED, SCANNING, CONVERTING };
 static const wchar_t *const states[] = {
     L"等待选择", L"已读取", L"已转换", L"已转换 · 请核对", L"操作失败", L"已取消",
@@ -38,7 +39,7 @@ typedef struct {
     HWND owner;
     int scan;
     wchar_t path[PATH_CAP], target[PATH_CAP];
-    char feed[NCI_NUM_SIZE], rpm[NCI_NUM_SIZE], diameter[NCI_NUM_SIZE];
+    char feed[NCI_NUM_SIZE], rpm[NCI_NUM_SIZE], diameter[NCI_NUM_SIZE], tool_number[NCI_NUM_SIZE];
     NciOptions options;
     const wchar_t *confirm_path;
     enum Status status;
@@ -52,7 +53,8 @@ typedef struct {
 static void start_job(int scan);
 static struct {
     HINSTANCE instance;
-    HWND window, src, dest, feed, rpm, diameter, report, open, save, convert, mode_split, mode_single, override_feed;
+    HWND window, src, dest, feed, rpm, diameter, tool_number, report, open, save, convert;
+    HWND mode_split, mode_single, override_feed, override_tool;
     HFONT normal, bold, large, small, action;
     int dpi;
     enum Status status;
@@ -196,6 +198,7 @@ static void choose_source(void) {
     SetWindowTextW(ui.feed, L"250");
     SetWindowTextW(ui.rpm, L"9000");
     SetWindowTextW(ui.diameter, L"10");
+    SetWindowTextW(ui.tool_number, L"1");
     start_job(1);
 }
 static void browse(int output) {
@@ -321,6 +324,8 @@ static void save_results(Job *job, const NciBuffers *outputs, HANDLE source) {
     const NciReport *r = &job->result;
     job->status = !clean || r->diameter_changed || r->feed_changed || r->rpm_changed ||
                   r->load_adjust_mismatch || r->multiple_diameters || r->multiple_rpms ||
+                  (r->override_tool && strcmp(r->tool_override_from, r->tool_override_to)) ||
+                  r->tool_override_multiple ||
                   r->missing_diameter || r->missing_rpm || r->anonymous_operation ||
                   r->low_rapid || r->missing_retract || r->corner_clamped ? WARNING : SAVED;
     return;
@@ -360,7 +365,8 @@ static int single_mode(void) {
 }
 static void enable_inputs(BOOL enabled) {
     HWND controls[] = {ui.open, ui.save, ui.src, ui.dest, ui.feed, ui.rpm, ui.diameter,
-                       ui.convert, ui.mode_single, ui.mode_split, ui.override_feed};
+                       ui.tool_number, ui.convert, ui.mode_single, ui.mode_split,
+                       ui.override_feed, ui.override_tool};
     for (size_t i = 0; i < ARRAYSIZE(controls); ++i) EnableWindow(controls[i], enabled);
     DragAcceptFiles(ui.window, enabled);
 }
@@ -377,9 +383,12 @@ static void start_job(int scan) {
         get_number(ui.feed, job->feed);
         get_number(ui.rpm, job->rpm);
         get_number(ui.diameter, job->diameter);
+        get_number(ui.tool_number, job->tool_number);
         job->options = (NciOptions){{job->feed, job->rpm, job->diameter},
             SendMessageW(ui.override_feed, BM_GETCHECK, 0, 0) == BST_CHECKED,
-            single_mode() ? NCI_SINGLE_FILE : NCI_SPLIT_OPERATIONS};
+            single_mode() ? NCI_SINGLE_FILE : NCI_SPLIT_OPERATIONS,
+            SendMessageW(ui.override_tool, BM_GETCHECK, 0, 0) == BST_CHECKED,
+            job->tool_number};
     }
     ui.job = job;
     enable_inputs(FALSE);
@@ -410,6 +419,10 @@ static void finish_job(Job *job) {
             if (*r->cls_feed) fill_number(ui.feed, r->cls_feed);
             if (*r->cls_diameter) fill_number(ui.diameter, r->cls_diameter);
             if (*r->cls_rpm) fill_number(ui.rpm, r->cls_rpm);
+            if (*r->cls_tool) fill_number(ui.tool_number, r->cls_tool);
+            if (r->multiple_tools)
+                MessageBoxW(ui.window, L"该 CLS 含多个刀号，已填入第一个刀号。勾选“覆盖刀具号”后才会统一修改。",
+                            TITLE, MB_ICONWARNING | MB_OK);
         }
         show_status(job->status, r->text);
         if (job->cleanup_warning)
@@ -490,19 +503,22 @@ static int controls(void) {
     ui.feed = edit(ID_FEED, L"250", 40, 285, 158);
     ui.rpm = edit(ID_RPM, L"9000", 218, 285, 158);
     ui.diameter = edit(ID_DIAMETER, L"10", 396, 285, 158);
+    ui.tool_number = edit(ID_TOOL_NUMBER, L"1", 574, 285, 166);
     ui.mode_split = child(L"BUTTON", ID_MODE_SPLIT, L"分工序文件", BS_AUTORADIOBUTTON | WS_GROUP, 40, 328, 130, 25, ui.normal);
     ui.mode_single = child(L"BUTTON", ID_MODE_SINGLE, L"单文件多工序（待 MC9.1 实测）", BS_AUTORADIOBUTTON, 180, 328, 268, 25, ui.normal);
-    ui.override_feed = child(L"BUTTON", ID_OVERRIDE, L"覆盖全部切削进给", BS_AUTOCHECKBOX | WS_GROUP, 468, 328, 200, 25, ui.normal);
+    ui.override_feed = child(L"BUTTON", ID_OVERRIDE, L"覆盖全部切削进给", BS_AUTOCHECKBOX | WS_GROUP, 448, 328, 120, 25, ui.normal);
+    ui.override_tool = child(L"BUTTON", ID_OVERRIDE_TOOL, L"覆盖刀具号", BS_AUTOCHECKBOX, 574, 328, 166, 25, ui.normal);
     SendMessageW(ui.mode_single, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(ui.override_feed, BM_SETCHECK, BST_UNCHECKED, 0);
-    ui.convert = child(L"BUTTON", ID_CONVERT, L"转换", BS_OWNERDRAW, 576, 258, 164, 63, ui.action);
+    SendMessageW(ui.override_tool, BM_SETCHECK, BST_UNCHECKED, 0);
+    ui.convert = child(L"BUTTON", ID_CONVERT, L"转换", BS_OWNERDRAW, 576, 350, 164, 63, ui.action);
     ui.report = child(L"EDIT", ID_REPORT, L"", ES_MULTILINE | ES_AUTOVSCROLL |
-                      ES_READONLY | WS_VSCROLL, 40, 415, 700, 98, ui.normal);
+                      ES_READONLY | WS_VSCROLL, 40, 465, 700, 110, ui.normal);
     if (!ui.normal || !ui.bold || !ui.large || !ui.action || !ui.small || !ui.src ||
-        !ui.dest || !ui.open || !ui.save || !ui.feed || !ui.rpm || !ui.diameter ||
-        !ui.convert || !ui.report || !ui.mode_split || !ui.mode_single || !ui.override_feed) return 0;
+        !ui.dest || !ui.open || !ui.save || !ui.feed || !ui.rpm || !ui.diameter || !ui.tool_number ||
+        !ui.convert || !ui.report || !ui.mode_split || !ui.mode_single || !ui.override_feed || !ui.override_tool) return 0;
     show_status(WAITING, L"选择 CLS 文件，或将文件拖入窗口。\r\n"
-                         L"读取后会自动填写刀径、转速和切削段最常用的进给，请核对参数再转换。");
+                         L"读取后会自动填写刀径、刀具号、转速和切削段最常用的进给，请核对参数再转换。");
     return 1;
 }
 
@@ -559,19 +575,21 @@ static void paint(HWND window) {
     field(dc, ui.src, 118, 122, 518);
     field(dc, ui.dest, 118, 170, 518);
 
-    section(dc, 230, 132, L"加工参数");
+    section(dc, 230, 175, L"加工参数");
     label(dc, box(40, 261, 158, 24), ui.small, MUTED, L"进给  mm/min", DT_LEFT);
     label(dc, box(218, 261, 158, 24), ui.small, MUTED, L"转速  rpm", DT_LEFT);
     label(dc, box(396, 261, 158, 24), ui.small, MUTED, L"刀具直径  mm", DT_LEFT);
+    label(dc, box(574, 261, 166, 24), ui.small, MUTED, L"刀具号", DT_LEFT);
     field(dc, ui.feed, 40, 285, 158);
     field(dc, ui.rpm, 218, 285, 158);
     field(dc, ui.diameter, 396, 285, 158);
+    field(dc, ui.tool_number, 574, 285, 166);
 
-    section(dc, 374, 150, L"转换报告");
+    section(dc, 425, 150, L"转换报告");
     COLORREF status = ui.status == FAILED ? BAD : ui.status == WARNING ? AMBER :
                       ui.status == WAITING || ui.status == CANCELLED ? MUTED : TEAL;
-    label(dc, box(365, 383, 375, 30), ui.normal, status, states[ui.status], DT_RIGHT);
-    label(dc, box(20, 524, 740, 38), ui.small, MUTED,
+    label(dc, box(365, 434, 375, 30), ui.normal, status, states[ui.status], DT_RIGHT);
+    label(dc, box(20, 590, 740, 28), ui.small, MUTED,
           L"导入 Mastercam 9.1 后，请先用 Backplot / Verify 检查刀路与安全高度，再后处理。", DT_CENTER);
     BitBlt(dest, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, prev);
@@ -714,7 +732,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command, int 
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
             HWND focus = GetFocus();
             int button = focus == ui.open || focus == ui.save || focus == ui.mode_split ||
-                         focus == ui.mode_single || focus == ui.override_feed;
+                         focus == ui.mode_single || focus == ui.override_feed || focus == ui.override_tool;
             SendMessageW(button ? focus : ui.convert, BM_CLICK, 0, 0);
             continue;
         }
