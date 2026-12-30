@@ -10,7 +10,7 @@
 #include "cls2nci_core.h"
 #include "output_batch.h"
 
-#define TITLE L"CLS 转 NCI 工具 v2.8.1"
+#define TITLE L"CLS 转 NCI 工具 v2.8.2"
 #define APP_CLASS L"Cls2NciTool.Main"
 #define WM_CONFIRM_REPLACE (WM_APP + 1)
 #define WM_JOB_DONE (WM_APP + 2)
@@ -186,21 +186,28 @@ static int extension(const wchar_t *path, const wchar_t *ext) {
     return n >= 4 && CompareStringOrdinal(path+n-4, 4, ext, 4, TRUE) == CSTR_EQUAL;
 }
 
+/* Use the same defaults at startup and before scanning every accepted source. */
+static void reset_source_settings(void) {
+    SendMessageW(ui.override_feed, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(ui.override_tool, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(ui.mode_split, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(ui.mode_single, BM_SETCHECK, BST_CHECKED, 0);
+    SetWindowTextW(ui.feed, L"250");
+    SetWindowTextW(ui.rpm, L"9000");
+    SetWindowTextW(ui.diameter, L"10");
+    SetWindowTextW(ui.tool_number, L"1");
+}
 static void choose_source(void) {
     if (!extension(ui.selected, L".cls")) {
         problem(L"请选择或拖入一个 .cls 文件。"); return;
     }
-    /* A tool override belongs to the previous selection, even if scanning fails. */
-    SendMessageW(ui.override_tool, BM_SETCHECK, BST_UNCHECKED, 0);
+    reset_source_settings();
+    ui.target[0] = 0; /* convert() resolves the new output edit before starting a job. */
     size_t n = (size_t)lstrlenW(ui.selected);
     memcpy(ui.path, ui.selected, (n+1)*sizeof(wchar_t));
     SetWindowTextW(ui.src, ui.path);
     memcpy(ui.selected+n-4, L".nci", 5*sizeof(wchar_t));
     SetWindowTextW(ui.dest, ui.selected);
-    SetWindowTextW(ui.feed, L"250");
-    SetWindowTextW(ui.rpm, L"9000");
-    SetWindowTextW(ui.diameter, L"10");
-    SetWindowTextW(ui.tool_number, L"1");
     start_job(1);
 }
 static void browse(int output) {
@@ -502,24 +509,22 @@ static int controls(void) {
     ui.open = child(L"BUTTON", ID_OPEN, L"浏览…", BS_OWNERDRAW, 648, 122, 92, 36, ui.normal);
     ui.dest = edit(ID_OUTPUT, L"", 118, 170, 518);
     ui.save = child(L"BUTTON", ID_SAVE, L"浏览…", BS_OWNERDRAW, 648, 170, 92, 36, ui.normal);
-    ui.feed = edit(ID_FEED, L"250", 40, 285, 158);
-    ui.rpm = edit(ID_RPM, L"9000", 218, 285, 158);
-    ui.diameter = edit(ID_DIAMETER, L"10", 396, 285, 158);
-    ui.tool_number = edit(ID_TOOL_NUMBER, L"1", 574, 285, 166);
+    ui.feed = edit(ID_FEED, L"", 40, 285, 158);
+    ui.rpm = edit(ID_RPM, L"", 218, 285, 158);
+    ui.diameter = edit(ID_DIAMETER, L"", 396, 285, 158);
+    ui.tool_number = edit(ID_TOOL_NUMBER, L"", 574, 285, 166);
     ui.mode_split = child(L"BUTTON", ID_MODE_SPLIT, L"分工序文件", BS_AUTORADIOBUTTON | WS_GROUP, 40, 328, 130, 25, ui.normal);
     ui.mode_single = child(L"BUTTON", ID_MODE_SINGLE, L"单文件多工序（待 MC9.1 实测）", BS_AUTORADIOBUTTON, 180, 328, 268, 25, ui.normal);
     ui.override_feed = child(L"BUTTON", ID_OVERRIDE, L"覆盖全部切削进给", BS_AUTOCHECKBOX | WS_GROUP, 448, 328, 120, 25, ui.normal);
     ui.override_tool = child(L"BUTTON", ID_OVERRIDE_TOOL, L"覆盖刀具号", BS_AUTOCHECKBOX, 574, 328, 166, 25, ui.normal);
-    SendMessageW(ui.mode_single, BM_SETCHECK, BST_CHECKED, 0);
-    SendMessageW(ui.override_feed, BM_SETCHECK, BST_UNCHECKED, 0);
-    SendMessageW(ui.override_tool, BM_SETCHECK, BST_UNCHECKED, 0);
     ui.convert = child(L"BUTTON", ID_CONVERT, L"转换", BS_OWNERDRAW, 576, 361, 164, 44, ui.action);
     ui.report = child(L"EDIT", ID_REPORT, L"", ES_MULTILINE | ES_AUTOVSCROLL |
                       ES_READONLY | WS_VSCROLL, 40, 465, 700, 110, ui.normal);
     if (!ui.normal || !ui.bold || !ui.large || !ui.action || !ui.small || !ui.src ||
         !ui.dest || !ui.open || !ui.save || !ui.feed || !ui.rpm || !ui.diameter || !ui.tool_number ||
         !ui.convert || !ui.report || !ui.mode_split || !ui.mode_single || !ui.override_feed || !ui.override_tool) return 0;
-    show_status(WAITING, L"选择 CLS 文件，或将文件拖入窗口。\r\n"
+    reset_source_settings();
+    show_status(WAITING, L"选择 CLS 文件，或将文件拖入窗口。换源会关闭两项覆盖并恢复单文件模式。\r\n"
                          L"读取后会自动填写刀径、刀具号、转速和切削段最常用的进给，请核对参数再转换。");
     return 1;
 }

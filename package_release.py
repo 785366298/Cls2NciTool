@@ -1,4 +1,4 @@
-"""Assemble the public v2.8.1 files from reviewed inputs, then seal and verify them."""
+"""Assemble the public v2.8.2 files from reviewed inputs, then seal and verify them."""
 import argparse
 from hashlib import sha256
 from pathlib import Path
@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-REPORT = "验证报告-v2.8.1.md"
+RELEASE = "release-v2.8.2"
+REPORT = "验证报告-v2.8.2.md"
 EXE = "Cls2NciTool.exe"
 MANIFEST = "SHA256SUMS.txt"
 FILES = sorted((
@@ -27,7 +28,7 @@ def write_manifest(folder):
             stream.write(f"{digest}  {name}\n")
 
 
-def verify(folder):
+def verify(folder, source_exe=None):
     entries = list(folder.rglob("*"))
     expected = set(FILES) | {MANIFEST, "assets", "examples"}
     if ({p.relative_to(folder).as_posix() for p in entries} != expected
@@ -39,7 +40,10 @@ def verify(folder):
         raise ValueError("Missing, duplicate or unexpected manifest entry")
     subprocess.run(["sha256sum", "--check", "--strict", "--quiet", MANIFEST],
                    cwd=folder, check=True, capture_output=True)
-    if sha256((folder / EXE).read_bytes()).hexdigest() not in (folder / REPORT).read_text(encoding="utf-8"):
+    binary = (folder / EXE).read_bytes()
+    if source_exe is not None and binary != source_exe.read_bytes():
+        raise ValueError("Root and packaged executables differ")
+    if sha256(binary).hexdigest() not in (folder / REPORT).read_text(encoding="utf-8"):
         raise ValueError("Report does not identify the packaged executable")
     if "合成示例" not in (folder / "examples/README.md").read_text(encoding="utf-8"):
         raise ValueError("Missing synthetic example label")
@@ -47,16 +51,27 @@ def verify(folder):
 
 def regression():
     with tempfile.TemporaryDirectory() as tmp:
-        folder = Path(tmp)
+        root = Path(tmp)
         for name in FILES:
-            path = folder / name
+            path = root / name
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(b"synthetic")
-        (folder / "examples/README.md").write_text("合成示例", encoding="utf-8")
-        report = folder / REPORT
-        report.write_text(sha256((folder / EXE).read_bytes()).hexdigest())
-        write_manifest(folder)
+        (root / "examples/README.md").write_text("合成示例", encoding="utf-8")
+        exe = root / EXE
+        (root / REPORT).write_text(sha256(exe.read_bytes()).hexdigest())
+        package(root)
+        folder = root / RELEASE
+        # A later build can leave a valid package but a different root executable.
+        exe.write_bytes(b"synthetiX")
         verify(folder)
+        try:
+            verify(folder, exe)
+        except ValueError as error:
+            assert "executables differ" in str(error)
+        else:
+            raise AssertionError("Root executable drift went undetected")
+        print("PASS D01: identical executable copied, one-byte root drift rejected despite valid package")
+        report = folder / REPORT
         with report.open("a", encoding="utf-8") as stream:
             stream.write("\nFinal edit\n")
         try:
@@ -77,37 +92,39 @@ def regression():
     print("PASS M03: stale report rejected, refreshed checksums verified, unlisted output rejected")
 
 
-def package():
-    target = ROOT / "release-v2.8.1"
+def package(root):
+    target = root / RELEASE
     if target.exists():
         raise FileExistsError("Release exists. Run --check from the release copy to verify it.")
-    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp) / target.name
         stage.mkdir()
         for name in FILES:
-            src = ROOT / name
+            src = root / name
             if not src.is_file() or src.resolve() != src:
                 raise ValueError(f"Expected regular source file: {name}")
             (stage / name).parent.mkdir(exist_ok=True)
             shutil.copy(src, stage / name)
         write_manifest(stage)
-        verify(stage)
+        verify(stage, root / EXE)
         stage.rename(target)
-    verify(target)
+    verify(target, root / EXE)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--test", action="store_true", help="exercise manifest checks in a temporary directory")
-    mode.add_argument("--check", action="store_true", help="verify this unpacked release before building")
+    mode.add_argument("--check", action="store_true", help="verify unpacked release or compare it with the development executable")
     mode.add_argument("--package", action="store_true", help="package reviewed files from the development tree")
     args = parser.parse_args()
     if args.test:
         regression()
     else:
-        if args.check:
+        if args.package:
+            package(ROOT)
+        elif (ROOT / MANIFEST).exists():
             verify(ROOT)
         else:
-            package()
+            verify(ROOT / RELEASE, ROOT / EXE)
         print(f"PASS release content and SHA-256: {len(FILES)}/{len(FILES)}")

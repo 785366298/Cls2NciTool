@@ -151,7 +151,7 @@ static int print_output_path(const char *path) {
 }
 static void usage(void) {
     fputs("用法：cls2nci_cli 输入.cls 输出.nci 进给 转速 刀径 [--override-feed | --no-override-feed] "
-          "[--tool-number N | --no-override-tool-number] [--mode separate|single]\n", stderr);
+          "[--tool-number N | --no-override-tool-number] [--mode single|separate|split | --single]\n", stderr);
 }
 int main(int argc, char **argv) {
     /* A closed report consumer must never interrupt a commit or rollback. */
@@ -167,7 +167,7 @@ int main(int argc, char **argv) {
     if (!setlocale(LC_CTYPE, "C.UTF-8")) setlocale(LC_CTYPE, "");
     if (argc < 6) { usage(); return 2; }
     /* Keep omitted and explicitly disabled distinct while parsing. */
-    int override_feed = -1, override_tool = -1;
+    int override_feed = -1, override_tool = -1, mode_seen = 0;
     const char *tool_number = NULL;
     NciOutputMode mode = NCI_SINGLE_FILE;
     for (int i = 6; i < argc; ++i) {
@@ -191,14 +191,21 @@ int main(int argc, char **argv) {
             } else if (!strncmp(arg, "--tool-number=", 14)) {
                 tool_number = arg + 14;
             }
-        } else if (!strcmp(arg, "--single") || !strcmp(arg, "--mode=single")) mode = NCI_SINGLE_FILE;
-        else if (!strcmp(arg, "--mode=separate") || !strcmp(arg, "--mode=split")) mode = NCI_SPLIT_OPERATIONS;
-        else if (!strcmp(arg, "--mode") && i + 1 < argc) {
-            ++i;
-            if (!strcmp(argv[i], "single")) mode = NCI_SINGLE_FILE;
-            else if (!strcmp(argv[i], "separate") || !strcmp(argv[i], "split")) mode = NCI_SPLIT_OPERATIONS;
+        } else {
+            const char *value;
+            if (!strcmp(arg, "--single")) value = "single";
+            else if (!strncmp(arg, "--mode=", 7)) value = arg + 7;
+            else if (!strcmp(arg, "--mode") && i + 1 < argc) value = argv[++i];
             else { usage(); return 2; }
-        } else { usage(); return 2; }
+            if (mode_seen) {
+                fputs("输出模式选项重复或冲突，请只指定一次 --mode 或 --single。\n", stderr);
+                return 2;
+            }
+            mode_seen = 1;
+            if (!strcmp(value, "single")) mode = NCI_SINGLE_FILE;
+            else if (!strcmp(value, "separate") || !strcmp(value, "split")) mode = NCI_SPLIT_OPERATIONS;
+            else { usage(); return 2; }
+        }
     }
     if (override_tool == 1 && !tool_number) {
         fputs("覆盖刀具号缺少数值，请使用 --tool-number N。\n", stderr);
