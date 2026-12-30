@@ -24,6 +24,7 @@ def check_selection():
     harness = r"""
 #include "cls2nci_core.h"
 #include <assert.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wctype.h>
@@ -54,6 +55,20 @@ static int checked[ID_OVERRIDE_TOOL+1], disabled[ID_OVERRIDE_TOOL+1];
 static wchar_t edits[ID_OVERRIDE_TOOL+1][128];
 static const wchar_t *choice;
 static int errors, alerts, dialog_error, thread_fails, drag_enabled;
+static SourceStamp current_stamp = {1, 2, 3, 4};
+static int stamp_fail;
+
+static int stamp_from_path(const wchar_t *path, SourceStamp *stamp, DWORD *code) {
+    (void)path;
+    if (stamp_fail) { *code = 5; return 0; }
+    (void)code;
+    *stamp = current_stamp;
+    return 1;
+}
+static int same_stamp(const SourceStamp *a, const SourceStamp *b) {
+    return a->size == b->size && a->write_time == b->write_time &&
+           a->volume_id == b->volume_id && a->file_id == b->file_id;
+}
 
 static void show_status(enum Status s, const wchar_t *value) { assert(value); ui.status = s; }
 static void problem(const wchar_t *msg) { assert(*msg); ++errors; }
@@ -111,7 +126,7 @@ static HANDLE start_thread(Job *job) {
     assert(job == ui.job && !drag_enabled && disabled[ui.override_feed] && disabled[ui.override_tool]);
     if (job->scan) {
         settings(0, L"250", L"9000", L"10", L"1");
-        assert(!*ui.target && !wcscmp(job->path, edits[ui.src]));
+        assert(!wcscmp(job->path, edits[ui.src]));
     }
     return !thread_fails;
 }
@@ -140,6 +155,8 @@ static void scan(const char *cls, int error_line) {
     int ok = nci_scan(cls, strlen(cls), &j->result, &j->error);
     assert(ok == !error_line && j->error.line == (size_t)error_line);
     j->failure = j->error.message;
+    j->source_stamp = current_stamp;
+    j->have_source_stamp = 1;
     j->status = ok ? SCANNED : FAILED;
     finish_job(j);
     assert(!ui.job && drag_enabled && !disabled[ui.override_feed] && !disabled[ui.override_tool]);
@@ -239,6 +256,29 @@ int main(void) {
     command(ID_OPEN, L"failed.cls");
     assert(!ui.job && errors == 6 && !wcscmp(edits[ui.dest], L"failed.nci"));
     settings(0, L"250", L"9000", L"10", L"1");
+
+    // A same-path re-export invalidates the previous scan. The changed file
+    // is scanned first, and a failed scan cannot fall back to old parameters.
+    thread_fails = 0;
+    command(ID_OPEN, L"same-path.cls");
+    scan(sensitive, 0);
+    manual();
+    current_stamp.size++;
+    stamp_fail = 1;
+    command(ID_CONVERT, NULL);
+    assert(!ui.job && !ui.scan_valid);
+    stamp_fail = 0;
+    command(ID_CONVERT, NULL);
+    assert(ui.job && ui.job->scan);
+    settings(0, L"250", L"9000", L"10", L"1");
+    scan("TLDATA/MILL,8\nCOOLNT/ON\n", 2);
+    assert(!ui.job && !ui.scan_valid);
+    command(ID_CONVERT, NULL);
+    assert(ui.job && ui.job->scan);
+    settings(0, L"250", L"9000", L"10", L"1");
+    scan(sensitive, 0);
+    settings(0, L"1000", L"9000", L"10", L"4");
+    check_output(sensitive, 0, L"custom.nci", 1);
 }
 """
     with tempfile.TemporaryDirectory() as tmp:
