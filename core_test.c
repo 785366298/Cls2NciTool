@@ -306,7 +306,7 @@ static void tool_override_test(void) {
               wcsstr(error.message, L"覆盖刀具号"));
         nci_free_report(&report);
     }
-    puts("PASS v2.8.3 tool override: multi-tool warning, invalid value family");
+    puts("PASS v2.8.4 tool override: multi-tool warning, invalid value family");
 }
 
 static void v2_arc_operation_test(void) {
@@ -423,7 +423,7 @@ static void modal_test(void) {
     CHECK(!strcmp(report.cls_feed_min, "75") && !strcmp(report.cls_feed_max, "100"));
     nci_free_report(&report);
     CHECK(nci_convert_v2(src, sizeof src - 1, &opts, &outputs, &report, &error));
-    CHECK(report.anonymous_operation && wcsstr(report.text, L"v2.8.3") && wcsstr(report.text, L"匿名工序"));
+    CHECK(report.anonymous_operation && wcsstr(report.text, L"v2.8.4") && wcsstr(report.text, L"匿名工序"));
     CHECK(strstr(outputs.items[0].data, "1\r\n0 0. 0. 1. 100. 3300\r\n1\r\n0 0. 0. 0. 100. 0\r\n"));
     CHECK(strstr(outputs.items[0].data, "0\r\n0 1. 0. 2. -2. 0\r\n1\r\n0 1. 0. 1. 75. 0\r\n"
                  "2\r\n0 0 0. -1. 0. 0. 0. -1. 75. 0\r\n"));

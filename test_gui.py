@@ -1,4 +1,5 @@
-"""Linux tests for the Win32 selection flow, conversion options and scaled geometry."""
+"""Linux tests for the Win32 selection, worker, conversion and scaled geometry."""
+from hashlib import sha256
 from pathlib import Path
 import re
 import subprocess
@@ -13,23 +14,56 @@ def section(start, end):
     return source[pos:source.index(end, pos)]
 
 
+def check_digest():
+    # Include embedded NULs, SHA-256 padding boundaries and a multi-read file.
+    lengths = [*range(130), 1024 * 1024 + 3]
+    data = bytes(range(256)) * 4097
+    harness = r"""
+#include "source_digest.h"
+#include <stdio.h>
+int main(void) {
+    static char data[1048579];
+    for (size_t i = 0; i < sizeof data; ++i) data[i] = (char)i;
+    for (size_t n = 0; n <= 130; ++n) {
+        SourceDigest d = source_digest(data, n == 130 ? sizeof data : n);
+        for (unsigned i = 0; i < 8; ++i) printf("%08x", d.words[i]);
+        putchar('\n');
+    }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "digest_test"
+        subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-I.", "-x", "c", "-", "-o", exe], cwd=root, input=harness.encode(), check=True)
+        output = subprocess.check_output([exe], cwd=tmp, text=True)
+        assert output.splitlines() == [sha256(data[:n]).hexdigest() for n in lengths]
+    print("PASS SHA-256: 131 binary inputs match hashlib, including padding boundaries")
+
+
 def check_selection():
     assert "reset_source_settings();" in section("static int controls(", "static void panel(")
     assert "首工序有效刀号" in source
     readme = (root / "README.md").read_text(encoding="utf-8").replace("**", "")
     assert "首工序有效刀号" in readme and "首工序没有 LOAD 时缺省为 1" in readme
 
-    # Compile the real Win32 event branches and job snapshots. Replace OS calls,
-    # then run the same scan and conversion core synchronously, without saving.
+    # Run the real event branches, read_cls, worker and core synchronously.
+    # Use a real file in a temporary directory. Capture each save in memory.
     harness = r"""
+#define _POSIX_C_SOURCE 200809L
 #include "cls2nci_core.h"
+#include "source_digest.h"
 #include <assert.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <wctype.h>
 typedef int HWND, HANDLE, BOOL, HINSTANCE, HFONT, LONG, HDROP;
 typedef unsigned DWORD, UINT;
+typedef uintptr_t WPARAM;
 typedef struct {
     int lStructSize, hwndOwner, nMaxFile, Flags;
     const wchar_t *lpstrFilter, *lpstrTitle, *lpstrDefExt;
@@ -42,7 +76,12 @@ enum { OFN_EXPLORER, OFN_PATHMUSTEXIST, OFN_NOCHANGEDIR, OFN_HIDEREADONLY, OFN_F
 #define lstrlenW wcslen
 #define ARRAYSIZE(s) (sizeof(s)/sizeof(*(s)))
 #define GetLastError() 1
-#define CloseHandle(a) ((void)(a))
+#define WINAPI
+#define INVALID_HANDLE_VALUE (-1)
+#define WM_JOB_DONE 20
+#define InterlockedExchange(p,v) (*(p) = (v))
+#define PostMessageW(w,m,p,l) ((w) && (m) == WM_JOB_DONE && (p) == (WPARAM)ui.job && !(l))
+#define min(a,b) ((a) < (b) ? (a) : (b))
 #define InvalidateRect(a,b,c) ((void)0)
 #define LOWORD(w) ((w)&65535)
 #define HIWORD(w) ((w)>>16)
@@ -55,25 +94,81 @@ static int checked[ID_OVERRIDE_TOOL+1], disabled[ID_OVERRIDE_TOOL+1];
 static wchar_t edits[ID_OVERRIDE_TOOL+1][128];
 static const wchar_t *choice;
 static int errors, alerts, dialog_error, thread_fails, drag_enabled;
-static SourceStamp current_stamp = {1, 2, 3, 4};
-static int stamp_fail;
-
-static int stamp_from_path(const wchar_t *path, SourceStamp *stamp, DWORD *code) {
-    (void)path;
-    if (stamp_fail) { *code = 5; return 0; }
-    (void)code;
-    *stamp = current_stamp;
+enum { GENERIC_READ = 1, FILE_SHARE_READ = 2, OPEN_EXISTING = 3,
+       FILE_ATTRIBUTE_NORMAL = 4, FILE_FLAG_SEQUENTIAL_SCAN = 8, ERROR_HANDLE_EOF = 38 };
+typedef struct { long long QuadPart; } LARGE_INTEGER;
+typedef struct {
+    DWORD nFileSizeHigh, nFileSizeLow, dwVolumeSerialNumber, nFileIndexHigh, nFileIndexLow;
+    struct { DWORD dwHighDateTime, dwLowDateTime; } ftLastWriteTime;
+} BY_HANDLE_FILE_INFORMATION;
+enum { NO_ERROR, FAIL_OPEN, FAIL_SIZE, FAIL_READ, FAIL_INFO, SIZE_MISMATCH };
+static int fault, handles, scans, conversions, saves;
+static size_t saved_count;
+static char saved[2][4096];
+static const char *file_name = "source.cls";
+static int CreateFileW(const wchar_t *path, int access, int share, void *a, int mode, int flags, void *b) {
+    assert(!wcscmp(path, ui.path) && access == GENERIC_READ && share == FILE_SHARE_READ);
+    assert(!a && !b && mode == OPEN_EXISTING && flags == (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN));
+    if (fault == FAIL_OPEN) return INVALID_HANDLE_VALUE;
+    int fd = open(file_name, O_RDONLY);
+    if (fd >= 0) ++handles;
+    return fd;
+}
+static void CloseHandle(HANDLE h) {
+    if (h != 1) { assert(h > 2 && close(h) == 0); --handles; }
+}
+static int GetFileSizeEx(HANDLE h, LARGE_INTEGER *size) {
+    struct stat st;
+    assert(fstat(h, &st) == 0);
+    size->QuadPart = st.st_size;
+    return fault != FAIL_SIZE;
+}
+static int ReadFile(HANDLE h, char *buf, DWORD n, DWORD *got, void *overlap) {
+    assert(!overlap);
+    if (fault == FAIL_READ) return 0;
+    ssize_t count = read(h, buf, n);
+    assert(count >= 0);
+    *got = (DWORD)count;
     return 1;
 }
-static int same_stamp(const SourceStamp *a, const SourceStamp *b) {
-    return a->size == b->size && a->write_time == b->write_time &&
-           a->volume_id == b->volume_id && a->file_id == b->file_id;
+static int GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORMATION *info) {
+    struct stat st;
+    assert(fstat(h, &st) == 0);
+    uint64_t t = (uint64_t)st.st_mtim.tv_sec * 10000000 + st.st_mtim.tv_nsec / 100;
+    info->ftLastWriteTime.dwHighDateTime = t >> 32;
+    info->ftLastWriteTime.dwLowDateTime = (DWORD)t;
+    info->nFileSizeHigh = (uint64_t)st.st_size >> 32;
+    info->nFileSizeLow = (DWORD)st.st_size + (fault == SIZE_MISMATCH);
+    info->dwVolumeSerialNumber = (DWORD)st.st_dev;
+    info->nFileIndexHigh = (uint64_t)st.st_ino >> 32;
+    info->nFileIndexLow = (DWORD)st.st_ino;
+    return fault != FAIL_INFO;
 }
+static void put(const char *path, const char *cls, int offset) {
+    FILE *f = fopen(path, "wb");
+    assert(f && fputs(cls, f) >= 0 && fclose(f) == 0);
+    struct timespec times[] = {{1700000000, 0}, {1700000000 + offset, 123456700}};
+    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
+}
+static void save_results(Job *j, const NciBuffers *out, HANDLE source_file) {
+    assert(!j->scan && source_file > 2 && handles == 1);
+    ++saves;
+    saved_count = out->count;
+    assert(saved_count && saved_count <= ARRAYSIZE(saved));
+    memset(saved, 0, sizeof saved);
+    for (size_t i = 0; i < saved_count; ++i) {
+        assert(out->items[i].size < sizeof saved[i]);
+        memcpy(saved[i], out->items[i].data, out->items[i].size);
+    }
+    j->status = SAVED;
+}
+#define nci_scan(...) (++scans, nci_scan(__VA_ARGS__))
+#define nci_convert_v2(...) (++conversions, nci_convert_v2(__VA_ARGS__))
 
 static void show_status(enum Status s, const wchar_t *value) { assert(value); ui.status = s; }
-static void problem(const wchar_t *msg) { assert(*msg); ++errors; }
+static void problem(const wchar_t *msg) { assert(*msg); ++errors; ui.status = FAILED; }
 static void io_error(const wchar_t *msg, DWORD code) { assert(code); problem(msg); }
-static int SendMessageW(HWND h, int msg, int val, int unused) {
+static int SendMessageW(HWND h, int msg, WPARAM val, int unused) {
     assert(!unused);
     if (msg == BM_SETCHECK) checked[h] = val;
     else assert(msg == BM_GETCHECK);
@@ -124,14 +219,12 @@ static void settings(int manual, const wchar_t *feed, const wchar_t *rpm,
 }
 static HANDLE start_thread(Job *job) {
     assert(job == ui.job && !drag_enabled && disabled[ui.override_feed] && disabled[ui.override_tool]);
-    if (job->scan) {
-        settings(0, L"250", L"9000", L"10", L"1");
-        assert(!wcscmp(job->path, edits[ui.src]));
-    }
+    assert(!wcscmp(job->path, edits[ui.src]));
     return !thread_fails;
 }
-""" + section("static void fill_number", "static wchar_t *output_path_for") + section(
-        "static int single_mode", "/* Fixed layout") + r"""
+""" + section("static int job_error(", "static DWORD stage_output(") + section(
+        "static void fill_number", "static wchar_t *output_path_for") + section(
+        "static DWORD WINAPI run_job(", "/* Fixed layout") + r"""
 static int dispatch(int msg, unsigned wp) {
     switch (msg) {
 """ + section("case WM_DROPFILES:", "case WM_DESTROY:") + r"""
@@ -149,19 +242,29 @@ static void manual(void) {
     SetWindowTextW(ui.tool_number, L"93");
     command(ID_SAVE, L"custom.nci");
 }
-static void scan(const char *cls, int error_line) {
+static void complete(enum Status expected, size_t error_line) {
     Job *j = ui.job;
-    assert(j && j->scan);
-    int ok = nci_scan(cls, strlen(cls), &j->result, &j->error);
-    assert(ok == !error_line && j->error.line == (size_t)error_line);
-    j->failure = j->error.message;
-    j->source_stamp = current_stamp;
-    j->have_source_stamp = 1;
-    j->status = ok ? SCANNED : FAILED;
+    int c = conversions, s = saves, n = scans;
+    assert(j && !j->done && !handles);
+    assert(run_job(j) == 0 && j->done && !handles);
+    assert(j->error.line == error_line);
+    if (error_line) assert(wcsstr(j->error.message, L"COOLNT"));
+    if (expected == SAVED) {
+        assert(conversions == c+1 && saves == s+1 && scans == n);
+    } else {
+        assert(conversions == c && saves == s && scans == n + !j->read_failed);
+    }
     finish_job(j);
+    assert(ui.status == expected && ui.scan_valid == (expected != FAILED));
     assert(!ui.job && drag_enabled && !disabled[ui.override_feed] && !disabled[ui.override_tool]);
 }
-static void check_output(const char *cls, int manual_mode, const wchar_t *target, size_t count) {
+static void scan(const char *cls, int error_line) {
+    assert(ui.job && ui.job->scan && !ui.scan_valid);
+    settings(0, L"250", L"9000", L"10", L"1");
+    put(file_name, cls, 0);
+    complete(error_line ? FAILED : SCANNED, error_line);
+}
+static void check_output(int manual_mode, const wchar_t *target, size_t count) {
     command(ID_CONVERT, NULL);
     Job *j = ui.job;
     assert(j && !j->scan && !wcscmp(j->target, target));
@@ -170,22 +273,155 @@ static void check_output(const char *cls, int manual_mode, const wchar_t *target
     drop(1, L"busy.cls");
     command(ID_OPEN, L"busy.cls");
     assert(ui.job == j && !wcscmp(ui.path, j->path));
-    NciBuffers out = {0};
-    assert(nci_convert_v2(cls, strlen(cls), &j->options, &out, &j->result, &j->error));
-    assert(out.count == count);
+    complete(SAVED, 0);
+    assert(saved_count == count);
     if (manual_mode) {
-        assert(j->result.feed_changed && j->result.override_tool);
-        assert(strstr(out.items[0].data, "93 19 5 1 15. 0.2 0. 0. 93 93 88. 88. 88. 1234 "));
+        for (size_t i = 0; i < count; ++i)
+            assert(strstr(saved[i], "93 19 5 1 15. 0.2 0. 0. 93 93 88. 88. 88. 1234 "));
     } else {
-        assert(!j->result.feed_changed && !j->result.override_tool);
-        assert(strstr(out.items[0].data,
+        assert(strstr(saved[0],
             "20004\r\n4 19 5 1 10. 0.2 0. 0. 4 4 1000. 50. 1000. 9000 1 2\r\n"));
-        assert(strstr(out.items[0].data,
+        assert(strstr(saved[0],
             "1\r\n0 0. 0. 0. 50. 0\r\n1\r\n0 1. 0. 0. 1000. 3300\r\n1\r\n0 2. 0. 0. 1000. 3300\r\n"));
     }
-    nci_free_all(&out);
-    j->status = SAVED;
-    finish_job(j);
+}
+static void click(void) { command(ID_CONVERT, NULL); }
+static void verify_properties(int size_changed, int time_changed, int id_changed) {
+    SourceStamp actual;
+    const SourceStamp *before = &ui.scanned.stamp;
+    int fd = open(file_name, O_RDONLY);
+    assert(fd >= 0 && stamp_from_handle(fd, &actual) && !close(fd));
+    assert(before->volume_id == actual.volume_id);
+    assert((before->size != actual.size) == size_changed);
+    assert((before->write_time != actual.write_time) == time_changed);
+    assert((before->file_id != actual.file_id) == id_changed);
+}
+static void compare_reselection(void) {
+    assert(!wcscmp(edits[ui.dest], L"custom.nci"));
+    click();
+    assert(!wcscmp(ui.job->target, L"custom.nci"));
+    complete(SAVED, 0);
+    assert(saved_count == 1);
+    char result[sizeof saved[0]];
+    memcpy(result, saved[0], sizeof result);
+    drop(1, L"same.cls");
+    complete(SCANNED, 0);
+    click();
+    complete(SAVED, 0);
+    assert(saved_count == 1 && !memcmp(result, saved[0], sizeof result));
+}
+static void changed_source(void) {
+    const char *a = "TOOL PATH/A\nLOAD/TOOL,7,ADJUST,7\nTLDATA/MILL,6\nSPINDL/RPM,1500,CLW\n"
+        "FEDRAT/310\nGOTO/2,0,0\nEND-OF-PATH\n";
+    const char *b = "TOOL PATH/A\nLOAD/TOOL,9,ADJUST,9\nTLDATA/MILL,3\nSPINDL/RPM,6200,CLW\n"
+        "FEDRAT/940\nGOTO/4,0,0\nEND-OF-PATH\n";
+    assert(strlen(a) == strlen(b));
+    for (int mode = 0; mode < 4; ++mode) {
+        command(ID_OPEN, L"same.cls");
+        scan(a, 0);
+        settings(0, L"310", L"1500", L"6", L"7");
+        if (mode) manual();
+        else command(ID_SAVE, L"custom.nci");
+        if (mode == 1) click();  // Rewrite between queuing and opening the file.
+        put(file_name, b, mode == 2);
+        verify_properties(0, mode == 2, 0);
+        if (mode != 1) click();
+        complete(REFILLED, 0);
+        settings(0, L"940", L"6200", L"3", L"9");
+        compare_reselection();
+    }
+    // A coordinate-only edit in the second read, beyond the first MiB.
+    const char *end = "TOOL PATH/Z\nFEDRAT/230\nGOTO/5,1,0\nEND-OF-PATH\n";
+    static char pair[1048576 + 512];
+    memset(pair, '$', 1048576);
+    snprintf(pair + 1048576, 512, "\n%s%s", a, end);
+    command(ID_OPEN, L"same.cls");
+    scan(pair, 0);
+    manual();
+    strstr(pair, "GOTO/5")[5] = '6';
+    put(file_name, pair, 0);
+    verify_properties(0, 0, 0);
+    click();
+    complete(REFILLED, 0);
+    settings(0, L"310", L"1500", L"6", L"7");
+    compare_reselection();
+    // Different length, no diameter, speed or tool: fill defaults.
+    manual();
+    put(file_name, end, 0);
+    verify_properties(1, 0, 0);
+    click();
+    complete(REFILLED, 0);
+    settings(0, L"230", L"9000", L"10", L"1");
+    compare_reselection();
+
+    command(ID_OPEN, L"same.cls");
+    scan(a, 0);
+    manual();
+    char broken[256];
+    strcpy(broken, a);
+    memcpy(strstr(broken, "TLDATA"), "COOLNT", 6);
+    put(file_name, broken, 0);
+    verify_properties(0, 0, 0);
+    click();
+    complete(FAILED, 3);
+    settings(0, L"250", L"9000", L"10", L"1");
+    manual();
+    click();
+    assert(ui.job->scan);
+    complete(FAILED, 3);
+    thread_fails = 1;
+    click();
+    assert(!ui.job && !ui.scan_valid);
+    thread_fails = 0;
+    put(file_name, b, 0);
+    click();
+    assert(ui.job->scan);
+    complete(SCANNED, 0);
+    settings(0, L"940", L"6200", L"3", L"9");
+    compare_reselection();
+}
+static void unchanged_source(const char *multi) {
+    command(ID_OPEN, L"same.cls");
+    scan(multi, 0);
+    manual();
+    check_output(1, L"custom.nci", 2);
+    char original[sizeof saved];
+    memcpy(original, saved, sizeof original);
+    for (int mode = -1; mode <= SIZE_MISMATCH; ++mode) {
+        if (mode == -1) {
+            put(file_name, multi, 1);
+            verify_properties(0, 1, 0);
+        } else if (mode == 0) {
+            put("new.cls", multi, 1);
+            assert(!rename("new.cls", file_name));
+            verify_properties(0, 0, 1);
+        } else {
+            fault = mode;
+            click();
+            complete(FAILED, 0);
+            click();
+            assert(ui.job->scan);
+            complete(FAILED, 0);
+            fault = NO_ERROR;
+            settings(1, L"88", L"1234", L"15", L"93");
+        }
+        click();
+        complete(PRESERVED, 0);
+        settings(1, L"88", L"1234", L"15", L"93");
+        check_output(1, L"custom.nci", 2);
+        assert(!memcmp(original, saved, sizeof saved));
+    }
+    // Preserve independently toggled overrides and a hand-edited value.
+    checked[ui.override_tool] = 0;
+    SetWindowTextW(ui.tool_number, L"ignored");
+    put(file_name, multi, 2);
+    click();
+    complete(PRESERVED, 0);
+    assert(checked[ui.override_feed] && !checked[ui.override_tool]);
+    assert(!wcscmp(edits[ui.tool_number], L"ignored"));
+    click();
+    complete(SAVED, 0);
+    assert(saved_count == 2 && strstr(saved[1], "7 19 5 1 15. 0.2 0. 0. 7 7 88."));
 }
 int main(void) {
     ui.window = 1; ui.src = ID_SOURCE; ui.dest = ID_OUTPUT; ui.open = ID_OPEN; ui.save = ID_SAVE;
@@ -217,7 +453,7 @@ int main(void) {
     command(ID_MODE_SPLIT, NULL);
     assert(!ui.job && errors == 4 && !wcscmp(ui.path, L"first.cls"));
     settings(1, L"88", L"1234", L"15", L"93");
-    check_output(multi, 1, L"custom.nci", 2);
+    check_output(1, L"custom.nci", 2);
     settings(1, L"88", L"1234", L"15", L"93");
 
     // Second pass reselects the same path via drag and drop.
@@ -228,7 +464,7 @@ int main(void) {
         assert(!wcscmp(ui.path, L"new.CLS") && !wcscmp(edits[ui.dest], L"new.nci"));
         scan(sensitive, 0);
         settings(0, L"1000", L"9000", L"10", L"4");
-        check_output(sensitive, 0, L"new.nci", 1);
+        check_output(0, L"new.nci", 1);
     }
     manual();
     drop(1, L"other.cls");
@@ -257,28 +493,12 @@ int main(void) {
     assert(!ui.job && errors == 6 && !wcscmp(edits[ui.dest], L"failed.nci"));
     settings(0, L"250", L"9000", L"10", L"1");
 
-    // A same-path re-export invalidates the previous scan. The changed file
-    // is scanned first, and a failed scan cannot fall back to old parameters.
+    assert(!ui.scan_valid);
     thread_fails = 0;
-    command(ID_OPEN, L"same-path.cls");
+    click();
     scan(sensitive, 0);
-    manual();
-    current_stamp.size++;
-    stamp_fail = 1;
-    command(ID_CONVERT, NULL);
-    assert(!ui.job && !ui.scan_valid);
-    stamp_fail = 0;
-    command(ID_CONVERT, NULL);
-    assert(ui.job && ui.job->scan);
-    settings(0, L"250", L"9000", L"10", L"1");
-    scan("TLDATA/MILL,8\nCOOLNT/ON\n", 2);
-    assert(!ui.job && !ui.scan_valid);
-    command(ID_CONVERT, NULL);
-    assert(ui.job && ui.job->scan);
-    settings(0, L"250", L"9000", L"10", L"1");
-    scan(sensitive, 0);
-    settings(0, L"1000", L"9000", L"10", L"4");
-    check_output(sensitive, 0, L"custom.nci", 1);
+    changed_source();
+    unchanged_source(multi);
 }
 """
     with tempfile.TemporaryDirectory() as tmp:
@@ -286,6 +506,8 @@ int main(void) {
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I.", "cls2nci_core.c",
                         "-x", "c", "-", "-lm", "-o", exe], input=harness.encode(), cwd=root, check=True)
         subprocess.run([exe], cwd=tmp, check=True)
+    print("PASS M05: equal-length edits, restored mtime, same inode, late changes, scan retry and byte checks")
+    print("PASS L06: touch, identical replacement, open/size/read/info failures retain edits, overrides, split and target")
     print("PASS M01/M04: browse/drop, reselect, cancel, busy, scan/start failure, resets and autofill")
     print("PASS M04: GUI job + core, F50/1000/1000 and 20004.12=50, explicit overrides and split preserved")
 
@@ -308,5 +530,6 @@ def check_layout():
 
 
 if __name__ == "__main__":
+    check_digest()
     check_selection()
     check_layout()

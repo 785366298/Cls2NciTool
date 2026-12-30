@@ -1,21 +1,22 @@
-"""Assemble the public v2.8.3 files from reviewed inputs, then seal and verify them."""
+"""Assemble the public v2.8.4 files from reviewed inputs, then seal and verify them."""
 import argparse
 from hashlib import sha256
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-RELEASE = "release-v2.8.3"
-REPORT = "验证报告-v2.8.3.md"
+RELEASE = "release-v2.8.4"
+REPORT = "验证报告-v2.8.4.md"
 EXE = "Cls2NciTool.exe"
 MANIFEST = "SHA256SUMS.txt"
 FILES = sorted((
     EXE, "README.md", "MAPPING.md", REPORT, "build.sh", "app.rc",
     "assets/app.manifest", "assets/cls2nci.ico",
     "cls2nci_core.c", "cls2nci_core.h", "arc_decimal.h", "cls2nci_cli.c",
-    "main_win32.c", "win32_runtime.c", "output_batch.h",
+    "main_win32.c", "win32_runtime.c", "output_batch.h", "source_digest.h",
     "core_test.c", "test_cli.py", "test_gui.py", "package_release.py",
     "examples/README.md", "examples/tool-number-demo.cls",
 ))
@@ -36,7 +37,10 @@ def verify(folder, source_exe=None):
             or not all((folder / name).is_file() for name in [*FILES, MANIFEST])):
         raise ValueError("Unexpected release tree")
     rows = (folder / MANIFEST).read_text(encoding="utf-8").splitlines()
-    if [row[64:] for row in rows] != ["  " + name for name in FILES]:
+    # Emit bare relative names. Also accept the uniform "./" from find .,
+    # without normalizing arbitrary paths or weakening the ordered allowlist.
+    prefix = "./" if rows and rows[0][66:].startswith("./") else ""
+    if [row[64:] for row in rows] != ["  " + prefix + name for name in FILES]:
         raise ValueError("Missing, duplicate or unexpected manifest entry")
     subprocess.run(["sha256sum", "--check", "--strict", "--quiet", MANIFEST],
                    cwd=folder, check=True, capture_output=True)
@@ -57,10 +61,29 @@ def regression():
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(b"synthetic")
         (root / "examples/README.md").write_text("合成示例", encoding="utf-8")
+        shutil.copyfile(__file__, root / "package_release.py")
         exe = root / EXE
         (root / REPORT).write_text(sha256(exe.read_bytes()).hexdigest())
         package(root)
         folder = root / RELEASE
+        manifest = folder / MANIFEST
+        rows = manifest.read_text(encoding="utf-8").splitlines()
+        assert [row[64:] for row in rows] == ["  " + name for name in FILES]
+        for cwd in (root, folder):
+            subprocess.run([sys.executable, "-E", "package_release.py", "--check"],
+                           cwd=cwd, check=True, capture_output=True)
+        prefixed = [row[:66] + "./" + row[66:] for row in rows]
+        manifest.write_text("\n".join(prefixed) + "\n", encoding="utf-8")
+        verify(folder, exe)
+        manifest.write_text("\n".join(rows[:1] + prefixed[1:]) + "\n", encoding="utf-8")
+        try:
+            verify(folder)
+        except ValueError as error:
+            assert "manifest entry" in str(error)
+        else:
+            raise AssertionError("Mixed manifest prefixes went undetected")
+        write_manifest(folder)
+        print("PASS D04: canonical relative paths, both --check entry points, uniform ./ accepted, mixed rejected")
         # A later build can leave a valid package but a different root executable.
         exe.write_bytes(b"synthetiX")
         verify(folder)

@@ -9,8 +9,9 @@
 #include <string.h>
 #include "cls2nci_core.h"
 #include "output_batch.h"
+#include "source_digest.h"
 
-#define TITLE L"CLS 转 NCI 工具 v2.8.3"
+#define TITLE L"CLS 转 NCI 工具 v2.8.4"
 #define APP_CLASS L"Cls2NciTool.Main"
 #define WM_CONFIRM_REPLACE (WM_APP + 1)
 #define WM_JOB_DONE (WM_APP + 2)
@@ -28,10 +29,13 @@ enum { WIDTH = 780, HEIGHT = 620, PATH_CAP = 32768 };
 enum { ID_OPEN = 101, ID_SAVE, ID_CONVERT, ID_SOURCE, ID_OUTPUT,
        ID_FEED, ID_RPM, ID_DIAMETER, ID_TOOL_NUMBER, ID_REPORT,
        ID_MODE_SPLIT, ID_MODE_SINGLE, ID_OVERRIDE, ID_OVERRIDE_TOOL };
-enum Status { WAITING, SCANNED, SAVED, WARNING, FAILED, CANCELLED, SCANNING, CONVERTING };
+enum Status { WAITING, SCANNED, SAVED, WARNING, FAILED, CANCELLED, SCANNING, CONVERTING,
+              REFILLED, PRESERVED };
 static const wchar_t *const states[] = {
-    L"等待选择", L"已读取", L"已转换", L"已转换 · 请核对", L"操作失败", L"已取消",
-    L"正在扫描", L"正在转换"
+    L"等待选择", L"已读取，请核对后点击转换", L"已转换", L"已转换 · 请核对", L"操作失败", L"已取消",
+    L"正在扫描", L"正在转换",
+    L"内容已变，已重填参数、关闭覆盖并恢复单文件，请核对后再转换",
+    L"内容未变，已保留原设置，请再次转换"
 };
 /* One job at a time. The worker owns the snapshot until it signals completion.
    Only the window thread accesses ui or displays dialogs. */
@@ -41,6 +45,11 @@ typedef struct {
     uint64_t volume_id;
     uint64_t file_id;
 } SourceStamp;
+typedef struct {
+    SourceStamp stamp;
+    SourceDigest digest;
+    int known;
+} SourceSnapshot;
 typedef struct {
     HWND owner;
     int scan;
@@ -54,9 +63,9 @@ typedef struct {
     const wchar_t *failure;
     DWORD win_error;
     int cleanup_warning;
-    SourceStamp source_stamp;
-    int have_source_stamp;
-    int invalidate_scan;
+    SourceSnapshot source;
+    int refill;
+    int read_failed;
     volatile LONG done;
 } Job;
 static void start_job(int scan);
@@ -69,7 +78,9 @@ static struct {
     enum Status status;
     wchar_t path[PATH_CAP], target[PATH_CAP], selected[PATH_CAP];
     wchar_t notice[PATH_CAP + 128];
-    SourceStamp scan_stamp;
+    /* A read failure revokes conversion permission. Keep the last successful
+       digest solely to decide whether a retry can preserve the edits. */
+    SourceSnapshot scanned;
     int scan_valid;
     Job *job;
 } ui;
@@ -106,14 +117,9 @@ static int job_error(Job *job, const wchar_t *message, DWORD code) {
     return 0;
 }
 
-/* Deny other writers and deletion while reading or converting. Keep this
-   handle open until commit, so an alias cannot replace the source file. */
-static int stamp_from_handle(HANDLE file, SourceStamp *stamp, DWORD *code) {
+static int stamp_from_handle(HANDLE file, SourceStamp *stamp) {
     BY_HANDLE_FILE_INFORMATION info;
-    if (!GetFileInformationByHandle(file, &info)) {
-        if (code) *code = GetLastError();
-        return 0;
-    }
+    if (!GetFileInformationByHandle(file, &info)) return 0;
     stamp->size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
     stamp->write_time = ((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32) |
                         info.ftLastWriteTime.dwLowDateTime;
@@ -122,24 +128,13 @@ static int stamp_from_handle(HANDLE file, SourceStamp *stamp, DWORD *code) {
     return 1;
 }
 
-static int stamp_from_path(const wchar_t *path, SourceStamp *stamp, DWORD *code) {
-    HANDLE file = CreateFileW(path, FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) {
-        if (code) *code = GetLastError();
-        return 0;
-    }
-    int ok = stamp_from_handle(file, stamp, code);
-    CloseHandle(file);
-    return ok;
-}
-
 static int same_stamp(const SourceStamp *a, const SourceStamp *b) {
     return a->size == b->size && a->write_time == b->write_time &&
            a->volume_id == b->volume_id && a->file_id == b->file_id;
 }
 
+/* Deny other writers and deletion while reading or converting. Keep this
+   handle open until commit, so an alias cannot replace the source file. */
 static HANDLE read_cls(Job *job, char **data, size_t *len, SourceStamp *stamp) {
     HANDLE file = CreateFileW(job->path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
@@ -175,8 +170,9 @@ static HANDLE read_cls(Job *job, char **data, size_t *len, SourceStamp *stamp) {
         pos += got;
     }
     (*data)[pos] = 0;
-    DWORD stamp_error = 0;
-    if (!stamp_from_handle(file, stamp, &stamp_error)) {
+    int stamped = stamp_from_handle(file, stamp);
+    if (!stamped || stamp->size != *len) {
+        DWORD stamp_error = stamped ? 0 : GetLastError();
         free(*data);
         CloseHandle(file);
         job_error(job, L"无法确认 CLS 文件版本，已停止操作。", stamp_error);
@@ -252,6 +248,7 @@ static void choose_source(void) {
         problem(L"请选择或拖入一个 .cls 文件。"); return;
     }
     reset_source_settings();
+    ui.scanned.known = 0;
     ui.scan_valid = 0;
     ui.target[0] = 0; /* convert() resolves the new output edit before starting a job. */
     size_t n = (size_t)lstrlenW(ui.selected);
@@ -398,33 +395,32 @@ static DWORD WINAPI run_job(void *context) {
     Job *job = context;
     char *data;
     size_t len;
-    SourceStamp actual_stamp = {0};
-    HANDLE file = read_cls(job, &data, &len, &actual_stamp);
-    if (file == INVALID_HANDLE_VALUE && !job->scan) job->invalidate_scan = 1;
-    if (file != INVALID_HANDLE_VALUE) {
-        if (!job->scan && (!job->have_source_stamp || !same_stamp(&actual_stamp, &job->source_stamp))) {
-            free(data);
-            CloseHandle(file);
-            job->invalidate_scan = 1;
-            job_error(job, L"CLS 文件在转换前后发生变化，已停止转换，请重新扫描。", 0);
-            goto done;
-        }
+    SourceSnapshot current = {0};
+    HANDLE file = read_cls(job, &data, &len, &current.stamp);
+    if (file == INVALID_HANDLE_VALUE) {
+        job->read_failed = 1;
+    } else {
+        /* Hash the exact bytes consumed by the core, even for an identical
+           timestamp and file ID. A conversion can only downgrade to a scan. */
+        current.digest = source_digest(data, len);
+        job->refill = !job->source.known ||
+            memcmp(current.digest.words, job->source.digest.words, sizeof current.digest.words) != 0;
+        if (job->refill || !same_stamp(&current.stamp, &job->source.stamp))
+            job->scan = 1;
         NciBuffers outputs = {0};
         int ok = job->scan ? nci_scan(data, len, &job->result, &job->error) :
                  nci_convert_v2(data, len, &job->options, &outputs, &job->result, &job->error);
         free(data);
         if (!ok) job_error(job, job->error.message, 0);
         else if (job->scan) {
-            job->source_stamp = actual_stamp;
-            job->have_source_stamp = 1;
+            current.known = 1;
+            job->source = current;
             job->status = SCANNED;
         }
         else save_results(job, &outputs, file);
         CloseHandle(file);
         nci_free_all(&outputs);
     }
-done:
-    ;
     /* Transfer ownership only after closing files and finishing rollback.
        A full message queue must not leave the window permanently busy. */
     HWND owner = job->owner;
@@ -452,11 +448,10 @@ static void start_job(int scan) {
     memset(job, 0, sizeof *job);
     job->owner = ui.window;
     job->scan = scan;
+    job->source = ui.scanned;
     memcpy(job->path, ui.path, sizeof job->path);
     if (!scan) {
         memcpy(job->target, ui.target, sizeof job->target);
-        job->source_stamp = ui.scan_stamp;
-        job->have_source_stamp = ui.scan_valid;
         get_number(ui.feed, job->feed);
         get_number(ui.rpm, job->rpm);
         get_number(ui.diameter, job->diameter);
@@ -470,7 +465,7 @@ static void start_job(int scan) {
     ui.job = job;
     enable_inputs(FALSE);
     show_status(scan ? SCANNING : CONVERTING,
-                scan ? L"正在扫描 CLS 文件，请稍候…" : L"正在转换并保存 NCI 文件，请稍候…");
+                scan ? L"正在扫描 CLS 文件，请稍候…" : L"正在校验 CLS 内容，校验通过后转换并保存…");
     HANDLE thread = CreateThread(NULL, 0, run_job, job, 0, NULL);
     if (thread) {
         CloseHandle(thread); /* The window never waits on a worker that may need a dialog. */
@@ -485,7 +480,13 @@ static void start_job(int scan) {
 static void finish_job(Job *job) {
     ui.job = NULL;
     enable_inputs(TRUE);
-    if (job->invalidate_scan || (job->scan && job->status != SCANNED)) ui.scan_valid = 0;
+    int rescanning = ui.scanned.known;
+    if (job->read_failed || job->scan) ui.scan_valid = 0;
+    if (job->refill) {
+        /* Even a malformed replacement must detach the old settings. */
+        reset_source_settings();
+        ui.scanned.known = 0;
+    }
     if (job->status == FAILED) {
         if (job->win_error) io_error(job->failure, job->win_error);
         else problem(job->failure);
@@ -494,8 +495,11 @@ static void finish_job(Job *job) {
     } else {
         NciReport *r = &job->result;
         if (job->scan) {
-            ui.scan_stamp = job->source_stamp;
+            ui.scanned = job->source;
             ui.scan_valid = 1;
+            if (rescanning) job->status = job->refill ? REFILLED : PRESERVED;
+        }
+        if (job->refill) {
             if (*r->cls_feed) fill_number(ui.feed, r->cls_feed);
             if (*r->cls_diameter) fill_number(ui.diameter, r->cls_diameter);
             if (*r->cls_rpm) fill_number(ui.rpm, r->cls_rpm);
@@ -520,25 +524,7 @@ static void convert(void) {
         CompareStringOrdinal(ui.path, -1, ui.target, -1, TRUE) == CSTR_EQUAL) {
         problem(L"输出路径无效或与输入文件相同。" ); return;
     }
-    SourceStamp current;
-    DWORD stamp_error = 0;
-    if (!ui.scan_valid) {
-        reset_source_settings();
-        start_job(1);
-        return;
-    }
-    if (!stamp_from_path(ui.path, &current, &stamp_error)) {
-        io_error(L"无法检查 CLS 文件，已停止转换。", stamp_error);
-        ui.scan_valid = 0;
-        return;
-    }
-    if (!same_stamp(&current, &ui.scan_stamp)) {
-        reset_source_settings();
-        ui.scan_valid = 0;
-        start_job(1);
-        return;
-    }
-    start_job(0);
+    start_job(!ui.scan_valid);
 }
 
 /* Fixed layout in logical pixels. Controls are native edits and buttons. */
@@ -682,9 +668,9 @@ static void paint(HWND window) {
     field(dc, ui.tool_number, 574, 285, 166);
 
     section(dc, 425, 150, L"转换报告");
-    COLORREF status = ui.status == FAILED ? BAD : ui.status == WARNING ? AMBER :
+    COLORREF status = ui.status == FAILED ? BAD : (ui.status == WARNING || ui.status == REFILLED) ? AMBER :
                       ui.status == WAITING || ui.status == CANCELLED ? MUTED : TEAL;
-    label(dc, box(365, 434, 375, 30), ui.normal, status, states[ui.status], DT_RIGHT);
+    label(dc, box(268, 434, 472, 30), ui.normal, status, states[ui.status], DT_RIGHT);
     label(dc, box(20, 590, 740, 28), ui.small, MUTED,
           L"导入 Mastercam 9.1 后，请先用 Backplot / Verify 检查刀路与安全高度，再后处理。", DT_CENTER);
     BitBlt(dest, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
