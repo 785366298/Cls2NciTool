@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <wchar.h>
 #include "output_batch.h"
+#include "source_snapshot.h"
 
 static const char *source_error(int code) {
     switch (code) {
@@ -25,6 +26,11 @@ static const char *source_error(int code) {
     default: return "读取 CLS 文件失败，请检查输入路径及存储设备。\n";
     }
 }
+static int same_version(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
+           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
 static char *read_source(const char *path, size_t *len, struct stat *info, const char **error) {
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
     if (fd < 0) { *error = source_error(errno); return NULL; }
@@ -36,21 +42,22 @@ static char *read_source(const char *path, size_t *len, struct stat *info, const
     else if (info->st_size < 0 || (uintmax_t)info->st_size > SIZE_MAX - 1)
         *error = "输入 CLS 文件大小无效或超出可读取范围。\n";
     if (*error) { close(fd); return NULL; }
-    FILE *f = fdopen(fd, "rb");
-    if (!f) { *error = source_error(errno); close(fd); return NULL; }
     *len = (size_t)info->st_size;
-    char *data = malloc(*len + 1);
-    if (!data) {
-        *error = source_error(ENOMEM);
-    } else {
-        int changed = fread(data, 1, *len, f) != *len || getc(f) != EOF;
-        int code = errno;
-        if (ferror(f)) *error = source_error(code);
-        else if (changed) *error = "读取过程中 CLS 文件长度发生变化，请重试。\n";
+    char *data = NULL;
+    SnapshotError code = 0;
+    SnapshotResult result = read_snapshot(fd, *len, &data, &code);
+    if (result == SNAPSHOT_OK) {
+        struct stat after;
+        if (fstat(fd, &after)) *error = source_error(errno);
+        else if (!same_version(info, &after)) result = SNAPSHOT_CHANGED;
     }
-    if (fclose(f) && !*error) *error = source_error(errno);
+    if (result == SNAPSHOT_IO) *error = source_error(code);
+    else if (result == SNAPSHOT_NOMEM) *error = source_error(ENOMEM);
+    else if (result == SNAPSHOT_LENGTH) *error = "读取过程中 CLS 文件长度发生变化，请重试。\n";
+    else if (result == SNAPSHOT_CHANGED)
+        *error = "读取过程中 CLS 文件发生变化，已停止操作。请等待导出完成后重试。\n";
+    if (close(fd) && !*error) *error = source_error(errno);
     if (*error) { free(data); return NULL; }
-    data[*len] = 0;
     return data;
 }
 static char *operation_path(const char *base, size_t index, size_t count) {

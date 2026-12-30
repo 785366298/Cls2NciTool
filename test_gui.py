@@ -101,8 +101,11 @@ typedef struct {
     DWORD nFileSizeHigh, nFileSizeLow, dwVolumeSerialNumber, nFileIndexHigh, nFileIndexLow;
     struct { DWORD dwHighDateTime, dwLowDateTime; } ftLastWriteTime;
 } BY_HANDLE_FILE_INFORMATION;
-enum { NO_ERROR, FAIL_OPEN, FAIL_SIZE, FAIL_READ, FAIL_INFO, SIZE_MISMATCH };
-static int fault, handles, scans, conversions, saves;
+enum { NO_ERROR, FAIL_OPEN, FAIL_SIZE, FAIL_READ, FAIL_INFO, SIZE_MISMATCH,
+       FAIL_REWIND, FAIL_VERIFY, FAIL_FINAL_INFO, TIME_MISMATCH };
+static int fault, handles, scans, conversions, saves, verifying;
+static const char *rewrite;
+static int rewrites;
 static size_t saved_count;
 static char saved[2][4096];
 static const char *file_name = "source.cls";
@@ -110,6 +113,7 @@ static int CreateFileW(const wchar_t *path, int access, int share, void *a, int 
     assert(!wcscmp(path, ui.path) && access == GENERIC_READ && share == FILE_SHARE_READ);
     assert(!a && !b && mode == OPEN_EXISTING && flags == (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN));
     if (fault == FAIL_OPEN) return INVALID_HANDLE_VALUE;
+    verifying = 0;
     int fd = open(file_name, O_RDONLY);
     if (fd >= 0) ++handles;
     return fd;
@@ -123,18 +127,40 @@ static int GetFileSizeEx(HANDLE h, LARGE_INTEGER *size) {
     size->QuadPart = st.st_size;
     return fault != FAIL_SIZE;
 }
+enum { FILE_BEGIN = 0 };
+static int SetFilePointerEx(HANDLE h, LARGE_INTEGER offset, void *out, DWORD origin) {
+    assert(!offset.QuadPart && !out && origin == FILE_BEGIN);
+    verifying = 1;
+    return fault != FAIL_REWIND && lseek(h, 0, SEEK_SET) == 0;
+}
 static int ReadFile(HANDLE h, char *buf, DWORD n, DWORD *got, void *overlap) {
     assert(!overlap);
-    if (fault == FAIL_READ) return 0;
+    if (fault == FAIL_READ || (verifying && fault == FAIL_VERIFY)) return 0;
     ssize_t count = read(h, buf, n);
     assert(count >= 0);
     *got = (DWORD)count;
+    if (rewrite) {
+        // Model a share that permits another writer. Restore the exact timestamp.
+        struct stat st;
+        assert(!verifying && count == 1048576 && !fstat(h, &st));
+        assert(st.st_size == (off_t)strlen(rewrite));
+        int fd = open(file_name, O_WRONLY);
+        struct timespec times[] = {st.st_atim, st.st_mtim};
+        assert(fd >= 0 && pwrite(fd, rewrite, st.st_size, 0) == st.st_size);
+        assert(!futimens(fd, times) && !close(fd));
+        rewrite = NULL;
+        ++rewrites;
+    }
     return 1;
 }
+#define _WIN32
+#include "source_snapshot.h"
+#undef _WIN32
 static int GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORMATION *info) {
     struct stat st;
     assert(fstat(h, &st) == 0);
     uint64_t t = (uint64_t)st.st_mtim.tv_sec * 10000000 + st.st_mtim.tv_nsec / 100;
+    if (verifying && fault == TIME_MISMATCH) ++t;
     info->ftLastWriteTime.dwHighDateTime = t >> 32;
     info->ftLastWriteTime.dwLowDateTime = (DWORD)t;
     info->nFileSizeHigh = (uint64_t)st.st_size >> 32;
@@ -142,7 +168,7 @@ static int GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORMATION *info
     info->dwVolumeSerialNumber = (DWORD)st.st_dev;
     info->nFileIndexHigh = (uint64_t)st.st_ino >> 32;
     info->nFileIndexLow = (DWORD)st.st_ino;
-    return fault != FAIL_INFO;
+    return fault != FAIL_INFO && !(verifying && fault == FAIL_FINAL_INFO);
 }
 static void put(const char *path, const char *cls, int offset) {
     FILE *f = fopen(path, "wb");
@@ -245,8 +271,13 @@ static void manual(void) {
 static void complete(enum Status expected, size_t error_line) {
     Job *j = ui.job;
     int c = conversions, s = saves, n = scans;
+    int before = rewrites;
     assert(j && !j->done && !handles);
     assert(run_job(j) == 0 && j->done && !handles);
+    if (before != rewrites) {
+        assert(j->read_failed && j->failure && wcsstr(j->failure, L"读取过程中 CLS 文件发生变化"));
+        assert(scans == n && conversions == c && saves == s);
+    }
     assert(j->error.line == error_line);
     if (error_line) assert(wcsstr(j->error.message, L"COOLNT"));
     if (expected == SAVED) {
@@ -330,7 +361,7 @@ static void changed_source(void) {
         settings(0, L"940", L"6200", L"3", L"9");
         compare_reselection();
     }
-    // A coordinate-only edit in the second read, beyond the first MiB.
+    // Before clicking, edit a coordinate located beyond the first MiB.
     const char *end = "TOOL PATH/Z\nFEDRAT/230\nGOTO/5,1,0\nEND-OF-PATH\n";
     static char pair[1048576 + 512];
     memset(pair, '$', 1048576);
@@ -380,6 +411,45 @@ static void changed_source(void) {
     settings(0, L"940", L"6200", L"3", L"9");
     compare_reselection();
 }
+static void concurrent_source(void) {
+    // Pre-scan AB: even an accidental match with the old scan digest must not
+    // authorize conversion of a torn AB read while AA is changing to BB.
+    const char *a = "TOOL PATH/T\nFEDRAT/310\nGOTO/2,1,0\nEND-OF-PATH\n";
+    static char pair[SNAPSHOT_BLOCK + 128], next[sizeof pair];
+    memset(pair, '$', SNAPSHOT_BLOCK);
+    memcpy(pair, a, strlen(a));
+    pair[SNAPSHOT_BLOCK - 1] = '\n';
+    strcpy(pair + SNAPSHOT_BLOCK, a);
+    strcpy(next, pair);
+    strstr(next, "GOTO/2")[5] = '4';
+    strstr(next + SNAPSHOT_BLOCK, "GOTO/2")[5] = '4';
+    for (int mode = 0; mode < 3; ++mode) {
+        command(ID_OPEN, L"same.cls");
+        if (mode) {
+            char *second = strstr(pair + SNAPSHOT_BLOCK, "GOTO/") + 5;
+            *second = '4';
+            scan(pair, 0);
+            *second = '2';
+            if (mode == 2) manual();
+            click();
+            assert(!ui.job->scan);
+        }
+        put(file_name, pair, 0);
+        rewrite = next;
+        complete(FAILED, 0);
+        assert(!rewrite && rewrites == mode + 1);
+        if (mode) verify_properties(0, 0, 0);
+        click();
+        assert(ui.job->scan);
+        complete(mode ? REFILLED : SCANNED, 0);
+        click();
+        complete(SAVED, 0);
+        assert(saved_count == 1 && !strstr(saved[0], "0 2. 1. 0. 310. 3300"));
+        const char *move = "0 4. 1. 0. 310. 3300";
+        const char *first = strstr(saved[0], move);
+        assert(first && strstr(first + 1, move));
+    }
+}
 static void unchanged_source(const char *multi) {
     command(ID_OPEN, L"same.cls");
     scan(multi, 0);
@@ -387,7 +457,7 @@ static void unchanged_source(const char *multi) {
     check_output(1, L"custom.nci", 2);
     char original[sizeof saved];
     memcpy(original, saved, sizeof original);
-    for (int mode = -1; mode <= SIZE_MISMATCH; ++mode) {
+    for (int mode = -1; mode <= TIME_MISMATCH; ++mode) {
         if (mode == -1) {
             put(file_name, multi, 1);
             verify_properties(0, 1, 0);
@@ -498,6 +568,7 @@ int main(void) {
     click();
     scan(sensitive, 0);
     changed_source();
+    concurrent_source();
     unchanged_source(multi);
 }
 """
@@ -507,6 +578,7 @@ int main(void) {
                         "-x", "c", "-", "-lm", "-o", exe], input=harness.encode(), cwd=root, check=True)
         subprocess.run([exe], cwd=tmp, check=True)
     print("PASS M05: equal-length edits, restored mtime, same inode, late changes, scan retry and byte checks")
+    print("PASS M06 GUI: 3 mid-read rewrites rejected before scan/convert/save, stable retry uses both new operations")
     print("PASS L06: touch, identical replacement, open/size/read/info failures retain edits, overrides, split and target")
     print("PASS M01/M04: browse/drop, reselect, cancel, busy, scan/start failure, resets and autofill")
     print("PASS M04: GUI job + core, F50/1000/1000 and 20004.12=50, explicit overrides and split preserved")

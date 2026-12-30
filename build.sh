@@ -65,7 +65,7 @@ SOURCE_DATE_EPOCH=0 "$zig" cc -target x86_64-windows-gnu -Wl,--subsystem,windows
 objdump -p "$build/Cls2NciTool.exe" > "$build/pe.txt"
 grep -q 'file format pei-x86-64' "$build/pe.txt"
 grep -E '^Subsystem[[:space:]]+00000002[[:space:]]+\(Windows GUI\)' "$build/pe.txt"
-for function in CreateThread PostMessageW SendMessageW; do
+for function in CreateThread PostMessageW SendMessageW SetFilePointerEx; do
     grep -qE "[[:space:]]${function}$" "$build/pe.txt"
 done
 dlls=$(awk '/DLL Name:/ {print tolower($3)}' "$build/pe.txt" | sort -u | paste -sd ' ')
@@ -79,13 +79,14 @@ pe = pathlib.Path(sys.argv[1]).read_bytes()
 header = int.from_bytes(pe[60:64], "little")
 if pe[header:header+4] != b"PE\0\0" or pe[header+8:header+12] != bytes(4):
     raise SystemExit("Unexpected PE signature or nonzero COFF timestamp")
-if b'<assemblyIdentity version="2.8.4.0"' not in pe:
-    raise SystemExit("Missing v2.8.4 assembly identity")
-for label in ("CLS 转 NCI 工具 v2.8.4", "v2.8.4  工序 ", "刀具号", "覆盖刀具号", "覆盖全部切削进给",
-              "输出目录不存在。", "输出文件 ", "正在转换", "内容已变，已重填参数", "内容未变，已保留原设置"):
+if b'<assemblyIdentity version="2.8.5.0"' not in pe:
+    raise SystemExit("Missing v2.8.5 assembly identity")
+for label in ("CLS 转 NCI 工具 v2.8.5", "v2.8.5  工序 ", "刀具号", "覆盖刀具号", "覆盖全部切削进给",
+              "输出目录不存在。", "输出文件 ", "正在转换", "内容已变，已重填参数", "内容未变，已保留原设置",
+              "读取过程中 CLS 文件发生变化"):
     if label.encode("utf-16-le") not in pe:
         raise SystemExit(f"Missing GUI string: {label}")
-print("PASS PE: zero COFF timestamp, v2.8.4 window title, report, overrides, busy and output messages (UTF-16LE)")
+print("PASS PE: zero COFF timestamp, v2.8.5 window title, report, overrides, busy and output messages (UTF-16LE)")
 PY
 mv -f -- "$build/Cls2NciTool.exe" ./Cls2NciTool.exe
 echo "PASS PE x64 GUI: $dlls"

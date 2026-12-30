@@ -10,8 +10,9 @@
 #include "cls2nci_core.h"
 #include "output_batch.h"
 #include "source_digest.h"
+#include "source_snapshot.h"
 
-#define TITLE L"CLS 转 NCI 工具 v2.8.4"
+#define TITLE L"CLS 转 NCI 工具 v2.8.5"
 #define APP_CLASS L"Cls2NciTool.Main"
 #define WM_CONFIRM_REPLACE (WM_APP + 1)
 #define WM_JOB_DONE (WM_APP + 2)
@@ -150,35 +151,27 @@ static HANDLE read_cls(Job *job, char **data, size_t *len, SourceStamp *stamp) {
         return INVALID_HANDLE_VALUE;
     }
     *len = (size_t)size.QuadPart;
-    *data = malloc(*len+1);
-    if (!*data) {
-        CloseHandle(file);
-        job_error(job, L"内存不足，无法读取 CLS 文件。", 0);
-        return INVALID_HANDLE_VALUE;
+    *data = NULL;
+    SourceStamp before;
+    SnapshotError code = 0;
+    const wchar_t *changed = L"读取过程中 CLS 文件发生变化，已停止操作。请等待导出完成后重试。";
+    if (!stamp_from_handle(file, &before))
+        job_error(job, L"无法确认 CLS 文件版本，已停止操作。", GetLastError());
+    else if (before.size != *len)
+        job_error(job, changed, 0);
+    else {
+        SnapshotResult result = read_snapshot(file, *len, data, &code);
+        if (result == SNAPSHOT_IO) job_error(job, L"读取 CLS 文件失败。", code);
+        else if (result == SNAPSHOT_NOMEM) job_error(job, L"内存不足，无法读取 CLS 文件。", 0);
+        else if (result != SNAPSHOT_OK) job_error(job, changed, 0);
+        else if (!stamp_from_handle(file, stamp))
+            job_error(job, L"无法确认 CLS 文件版本，已停止操作。", GetLastError());
+        else if (!same_stamp(&before, stamp)) job_error(job, changed, 0);
+        else return file;
     }
-    size_t pos = 0;
-    while (pos < *len) {
-        DWORD got = 0;
-        DWORD chunk = (DWORD)min(*len - pos, (size_t)1048576);
-        if (!ReadFile(file, *data + pos, chunk, &got, NULL) || !got) {
-            DWORD code = GetLastError();
-            free(*data);
-            CloseHandle(file);
-            job_error(job, L"读取 CLS 文件失败。", code ? code : ERROR_HANDLE_EOF);
-            return INVALID_HANDLE_VALUE;
-        }
-        pos += got;
-    }
-    (*data)[pos] = 0;
-    int stamped = stamp_from_handle(file, stamp);
-    if (!stamped || stamp->size != *len) {
-        DWORD stamp_error = stamped ? 0 : GetLastError();
-        free(*data);
-        CloseHandle(file);
-        job_error(job, L"无法确认 CLS 文件版本，已停止操作。", stamp_error);
-        return INVALID_HANDLE_VALUE;
-    }
-    return file;
+    free(*data);
+    CloseHandle(file);
+    return INVALID_HANDLE_VALUE;
 }
 
 static DWORD stage_output(OutputFile *dest, const NciBuffer *out, int batch) {

@@ -1,4 +1,4 @@
-"""Assemble the public v2.8.4 files from reviewed inputs, then seal and verify them."""
+"""Assemble the public v2.8.5 files from reviewed inputs, then seal and verify them."""
 import argparse
 from hashlib import sha256
 from pathlib import Path
@@ -8,15 +8,15 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-RELEASE = "release-v2.8.4"
-REPORT = "验证报告-v2.8.4.md"
+RELEASE = "release-v2.8.5"
+REPORT = "验证报告-v2.8.5.md"
 EXE = "Cls2NciTool.exe"
 MANIFEST = "SHA256SUMS.txt"
 FILES = sorted((
     EXE, "README.md", "MAPPING.md", REPORT, "build.sh", "app.rc",
     "assets/app.manifest", "assets/cls2nci.ico",
     "cls2nci_core.c", "cls2nci_core.h", "arc_decimal.h", "cls2nci_cli.c",
-    "main_win32.c", "win32_runtime.c", "output_batch.h", "source_digest.h",
+    "main_win32.c", "win32_runtime.c", "output_batch.h", "source_digest.h", "source_snapshot.h",
     "core_test.c", "test_cli.py", "test_gui.py", "package_release.py",
     "examples/README.md", "examples/tool-number-demo.cls",
 ))
